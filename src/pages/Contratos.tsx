@@ -7,9 +7,10 @@ import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { supabase } from '@/integrations/supabase/client';
-import { FileText, Plus, Search, Calendar, MapPin, Users, Briefcase, Handshake, Archive, Eye, AlertTriangle, Clock, FolderOpen, Pencil, Trash2, FileStack } from 'lucide-react';
+import { FileText, Plus, Search, Calendar, MapPin, Users, Briefcase, Handshake, Archive, Eye, AlertTriangle, Clock, FolderOpen, Pencil, Trash2, FileStack, SlidersHorizontal, X, CheckSquare } from 'lucide-react';
 import { toast } from 'sonner';
 import { ContratoForm, ContratoCategoria, STATUS_CONTRATO_OPTIONS } from '@/components/forms/ContratoForm';
 import { ImportarContratosLote } from '@/components/contratos/ImportarContratosLote';
@@ -38,6 +39,14 @@ const statusContratoColor: Record<string, string> = {
 };
 const statusContratoLabel = (s: string) => STATUS_CONTRATO_OPTIONS.find((o) => o.value === s)?.label || s;
 
+const TIPO_LABEL: Record<string, string> = {
+  locacao: 'Locação', administracao: 'Administração', intermediacao: 'Intermediação / venda', trabalho: 'Trabalho',
+  prestacao_servicos: 'Prestação de serviços', parceria: 'Parceria', outro: 'Outro',
+};
+const FILTROS_INICIAIS = { origem: 'todos', tipo: 'todos', arquivo: 'todos', vencimento: 'todos', cliente: 'todos', ordem: 'recentes' };
+const ehImportado = (c: any) => typeof c.observacoes === 'string' && c.observacoes.includes('[lote:');
+const diasAte = (d: string | null) => (d ? Math.floor((parseISO(d).getTime() - Date.now()) / 86400000) : null);
+
 const mesesRestantes = (dataFim: string | null) => {
   if (!dataFim) return null;
   const fim = parseISO(dataFim);
@@ -59,7 +68,15 @@ const Contratos = () => {
   const [editing, setEditing] = useState<any>(null);
   const [archive, setArchive] = useState<{ open: boolean; id: string; archive: boolean }>({ open: false, id: '', archive: true });
   const [del, setDel] = useState<{ open: boolean; id: string }>({ open: false, id: '' });
+  const [filtros, setFiltros] = useState(FILTROS_INICIAIS);
+  const [mostrarFiltros, setMostrarFiltros] = useState(false);
+  const [selecionados, setSelecionados] = useState<Set<string>>(new Set());
+  const [massa, setMassa] = useState<null | 'excluir' | 'arquivar' | 'desarquivar'>(null);
+  const [processando, setProcessando] = useState(false);
   const debounced = useDebounce(searchTerm, 300);
+  const setFiltro = (k: keyof typeof FILTROS_INICIAIS, v: string) => setFiltros((f) => ({ ...f, [k]: v }));
+  const filtrosAtivos = (Object.keys(FILTROS_INICIAIS) as (keyof typeof FILTROS_INICIAIS)[])
+    .filter((k) => k !== 'ordem' && filtros[k] !== FILTROS_INICIAIS[k]).length + (statusFilter !== 'todos' ? 1 : 0);
 
   const { data: contracts = [], isLoading } = useQuery({
     queryKey: ['contracts'],
@@ -105,14 +122,82 @@ const Contratos = () => {
 
   const filtered = useMemo(() => {
     const t = debounced.toLowerCase();
-    return contracts.filter((c: any) => {
-      const matches = !t || [c.codigo, clienteNome(c), c.endereco_imovel, c.tipo, c.contato_vinculado].some((x) => x?.toLowerCase().includes(t));
-      const matchesStatus = statusFilter === 'todos' || c.status_contrato === statusFilter;
-      if (activeTab === 'arquivados') return matches && c.arquivado && matchesStatus;
-      if (activeTab === 'todos') return matches && !c.arquivado && matchesStatus;
-      return matches && c.categoria === activeTab && !c.arquivado && matchesStatus;
+    const lista = contracts.filter((c: any) => {
+      const matches = !t || [c.codigo, clienteNome(c), c.endereco_imovel, c.tipo, c.contato_vinculado, c.observacoes].some((x) => x?.toLowerCase().includes(t));
+      if (!matches) return false;
+      if (statusFilter !== 'todos' && c.status_contrato !== statusFilter) return false;
+      if (activeTab === 'arquivados' ? !c.arquivado : c.arquivado) return false;
+      if (!['todos', 'arquivados'].includes(activeTab) && c.categoria !== activeTab) return false;
+      if (filtros.origem === 'importados' && !ehImportado(c)) return false;
+      if (filtros.origem === 'manuais' && ehImportado(c)) return false;
+      if (filtros.tipo !== 'todos' && c.tipo !== filtros.tipo) return false;
+      const temArquivo = !!c.arquivo_url || (documentCounts[c.id] || 0) > 0;
+      if (filtros.arquivo === 'com' && !temArquivo) return false;
+      if (filtros.arquivo === 'sem' && temArquivo) return false;
+      const semCliente = c.categoria === 'funcionario' ? !c.funcionario_id : c.categoria === 'parceria' ? !c.parceria_nome : !c.cliente_id;
+      if (filtros.cliente === 'sem' && !semCliente) return false;
+      if (filtros.cliente === 'com' && semCliente) return false;
+      if (filtros.vencimento !== 'todos') {
+        const d = diasAte(c.data_fim);
+        if (filtros.vencimento === 'sem_data') { if (d !== null) return false; }
+        else if (filtros.vencimento === 'vencidos') { if (d === null || d >= 0) return false; }
+        else { const lim = Number(filtros.vencimento); if (d === null || d < 0 || d > lim) return false; }
+      }
+      return true;
     });
-  }, [contracts, debounced, statusFilter, activeTab]);
+    const nome = (c: any) => clienteNome(c).toLowerCase();
+    const ord: Record<string, (a: any, b: any) => number> = {
+      recentes: () => 0,
+      antigos: (a, b) => (a.created_at || '').localeCompare(b.created_at || ''),
+      nome: (a, b) => nome(a).localeCompare(nome(b), 'pt-BR'),
+      vencimento: (a, b) => (a.data_fim || '9999').localeCompare(b.data_fim || '9999'),
+      valor: (a, b) => (b.valor || 0) - (a.valor || 0),
+    };
+    return filtros.ordem === 'recentes' ? lista : [...lista].sort(ord[filtros.ordem]);
+  }, [contracts, debounced, statusFilter, activeTab, filtros, documentCounts]);
+
+  const idsFiltrados = useMemo(() => filtered.map((c: any) => c.id), [filtered]);
+  const selecionadosVisiveis = idsFiltrados.filter((id: string) => selecionados.has(id));
+  const todosMarcados = idsFiltrados.length > 0 && selecionadosVisiveis.length === idsFiltrados.length;
+  const alternar = (id: string) => setSelecionados((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const marcarTodos = () => setSelecionados(todosMarcados ? new Set() : new Set(idsFiltrados));
+  const limparSelecao = () => setSelecionados(new Set());
+
+  const executarMassa = async () => {
+    const ids = selecionadosVisiveis;
+    if (!ids.length || !massa) return;
+    setProcessando(true);
+    try {
+      if (massa === 'excluir') {
+        const { data: docs } = await supabase.from('documents').select('url').in('contrato_id', ids);
+        const arquivos = contracts.filter((c: any) => ids.includes(c.id)).map((c: any) => c.arquivo_url).filter(Boolean);
+        const { error } = await supabase.from('contracts').delete().in('id', ids);
+        if (error) throw error;
+        await Promise.all([...(docs || []).map((d: any) => removePrivateFile(d.url)), ...arquivos.map((u: string) => removePrivateFile(u))]);
+        toast.success(`${ids.length} contrato(s) excluído(s)`);
+      } else {
+        const { error } = await supabase.from('contracts').update({ arquivado: massa === 'arquivar' }).in('id', ids);
+        if (error) throw error;
+        toast.success(`${ids.length} contrato(s) ${massa === 'arquivar' ? 'arquivado(s)' : 'desarquivado(s)'}`);
+      }
+      limparSelecao();
+      refresh();
+    } catch (e) {
+      toast.error(friendlyError(e, 'Não deu para concluir a ação'));
+    } finally {
+      setProcessando(false);
+      setMassa(null);
+    }
+  };
+
+  const mudarStatusEmMassa = async (status: string) => {
+    const ids = selecionadosVisiveis;
+    if (!ids.length) return;
+    const { error } = await supabase.from('contracts').update({ status_contrato: status }).in('id', ids);
+    if (error) return toast.error(friendlyError(error, 'Erro ao mudar status'));
+    toast.success(`Status de ${ids.length} contrato(s) alterado para "${statusContratoLabel(status)}"`);
+    refresh();
+  };
 
   const pg = usePagination({ data: filtered, itemsPerPage: 10 });
   const proximosVencimento = contracts.filter((c: any) => precisaNotificar(c.data_inicio, c.prazo_meses) && !c.arquivado && c.status === 'ativo').length;
@@ -172,14 +257,48 @@ const Contratos = () => {
             <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
             <Input placeholder="Buscar por código, cliente, endereço, contato..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} className="pl-9" />
           </div>
-          <Select value={statusFilter} onValueChange={setStatusFilter}>
-            <SelectTrigger className="w-full sm:w-56"><SelectValue placeholder="Filtrar status" /></SelectTrigger>
+          <Button variant={mostrarFiltros || filtrosAtivos ? 'secondary' : 'outline'} onClick={() => setMostrarFiltros((v) => !v)}>
+            <SlidersHorizontal className="mr-2 h-4 w-4" />Filtros{filtrosAtivos > 0 && <Badge className="ml-2 h-5 px-1.5">{filtrosAtivos}</Badge>}
+          </Button>
+          <Select value={filtros.ordem} onValueChange={(v) => setFiltro('ordem', v)}>
+            <SelectTrigger className="w-full sm:w-52"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="todos">Todos Status</SelectItem>
-              {STATUS_CONTRATO_OPTIONS.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+              <SelectItem value="recentes">Mais recentes primeiro</SelectItem>
+              <SelectItem value="antigos">Mais antigos primeiro</SelectItem>
+              <SelectItem value="nome">Nome (A a Z)</SelectItem>
+              <SelectItem value="vencimento">Vencem primeiro</SelectItem>
+              <SelectItem value="valor">Maior valor</SelectItem>
             </SelectContent>
           </Select>
         </div>
+
+        {mostrarFiltros && (
+          <div className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-3">
+            {([
+              ['Status', statusFilter, setStatusFilter, [['todos', 'Todos'], ...STATUS_CONTRATO_OPTIONS.map((o) => [o.value, o.label])]],
+              ['Tipo de contrato', filtros.tipo, (v: string) => setFiltro('tipo', v), [['todos', 'Todos'], ...Object.entries(TIPO_LABEL)]],
+              ['Vencimento', filtros.vencimento, (v: string) => setFiltro('vencimento', v), [['todos', 'Qualquer data'], ['vencidos', 'Já vencidos'], ['30', 'Vencem em até 30 dias'], ['60', 'Vencem em até 60 dias'], ['90', 'Vencem em até 90 dias'], ['sem_data', 'Sem data de fim']]],
+              ['Arquivo do contrato', filtros.arquivo, (v: string) => setFiltro('arquivo', v), [['todos', 'Todos'], ['com', 'Com arquivo'], ['sem', 'Sem arquivo']]],
+              ['Cliente', filtros.cliente, (v: string) => setFiltro('cliente', v), [['todos', 'Todos'], ['com', 'Com cliente'], ['sem', 'Sem cliente definido']]],
+              ['Origem', filtros.origem, (v: string) => setFiltro('origem', v), [['todos', 'Todos'], ['importados', 'Importados (vários de uma vez)'], ['manuais', 'Cadastrados à mão']]],
+            ] as [string, string, (v: string) => void, string[][]][]).map(([rotulo, valor, onChange, opcoes]) => (
+              <div key={rotulo} className="space-y-1">
+                <p className="text-xs font-medium text-muted-foreground">{rotulo}</p>
+                <Select value={valor} onValueChange={onChange}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>{opcoes.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+            ))}
+            {filtrosAtivos > 0 && (
+              <div className="flex items-end">
+                <Button variant="ghost" size="sm" onClick={() => { setFiltros((f) => ({ ...FILTROS_INICIAIS, ordem: f.ordem })); setStatusFilter('todos'); }}>
+                  <X className="mr-1 h-4 w-4" />Limpar filtros
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
           <TabsList className="w-full justify-start lg:grid lg:grid-cols-6">
@@ -194,6 +313,36 @@ const Contratos = () => {
             <div className="flex flex-wrap justify-end gap-2">
               <Button variant="outline" onClick={() => setLoteOpen(true)}><FileStack className="mr-2 h-4 w-4" />Importar vários (PDF)</Button>
               <Button onClick={openNew}><Plus className="mr-2 h-4 w-4" />Novo Contrato</Button>
+            </div>
+          )}
+
+          {!isLoading && filtered.length > 0 && (canUpdate('contratos') || canDelete('contratos')) && (
+            <div className={`sticky top-0 z-20 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 ${selecionadosVisiveis.length ? 'bg-primary/10 border-primary/40' : 'bg-card'}`}>
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <Checkbox checked={todosMarcados ? true : selecionadosVisiveis.length ? 'indeterminate' : false} onCheckedChange={marcarTodos} />
+                {selecionadosVisiveis.length
+                  ? <b>{selecionadosVisiveis.length} selecionado{selecionadosVisiveis.length === 1 ? '' : 's'}</b>
+                  : <span className="text-muted-foreground">Selecionar todos ({filtered.length})</span>}
+              </label>
+              {selecionadosVisiveis.length > 0 && (
+                <div className="ml-auto flex flex-wrap items-center gap-2">
+                  {canUpdate('contratos') && (
+                    <>
+                      <Select value="" onValueChange={mudarStatusEmMassa}>
+                        <SelectTrigger className="h-9 w-44"><SelectValue placeholder="Mudar status…" /></SelectTrigger>
+                        <SelectContent>{STATUS_CONTRATO_OPTIONS.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent>
+                      </Select>
+                      <Button size="sm" variant="outline" onClick={() => setMassa(activeTab === 'arquivados' ? 'desarquivar' : 'arquivar')}>
+                        <Archive className="mr-2 h-4 w-4" />{activeTab === 'arquivados' ? 'Desarquivar' : 'Arquivar'}
+                      </Button>
+                    </>
+                  )}
+                  {canDelete('contratos') && (
+                    <Button size="sm" variant="destructive" onClick={() => setMassa('excluir')}><Trash2 className="mr-2 h-4 w-4" />Excluir</Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={limparSelecao}><X className="h-4 w-4" /></Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -214,13 +363,18 @@ const Contratos = () => {
                   const notificar = precisaNotificar(c.data_inicio, c.prazo_meses);
                   const Icon = categoriaIcon[c.categoria] || FileText;
                   return (
-                    <Card key={c.id} className={`hover:shadow-md transition-shadow ${notificar ? 'border-yellow-500/50' : ''}`}>
+                    <Card key={c.id} className={`hover:shadow-md transition-shadow ${selecionados.has(c.id) ? 'border-primary ring-1 ring-primary' : notificar ? 'border-yellow-500/50' : ''}`}>
                       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
                         <div className="flex items-center gap-2 flex-wrap">
+                          {(canUpdate('contratos') || canDelete('contratos')) && (
+                            <Checkbox checked={selecionados.has(c.id)} onCheckedChange={() => alternar(c.id)} aria-label="Selecionar contrato" className="mr-1" />
+                          )}
                           <Icon className="h-4 w-4" />
                           <CardTitle className="text-base font-medium">{clienteNome(c)}</CardTitle>
                           <Badge variant="outline" className="text-xs">{categoriaLabel[c.categoria]}</Badge>
                           {c.status_contrato && <Badge variant="outline" className={statusContratoColor[c.status_contrato]}>{statusContratoLabel(c.status_contrato)}</Badge>}
+                          {c.tipo && TIPO_LABEL[c.tipo] && <Badge variant="secondary" className="text-xs font-normal">{TIPO_LABEL[c.tipo]}</Badge>}
+                          {ehImportado(c) && <Badge variant="outline" className="text-xs font-normal text-muted-foreground">Importado</Badge>}
                         </div>
                         <div className="flex items-center gap-2">
                           {meses !== null && (
@@ -373,6 +527,18 @@ const Contratos = () => {
           title="Excluir Contrato"
           description="Tem certeza que deseja excluir este contrato? Todos os documentos vinculados também serão removidos. Esta ação não pode ser desfeita."
           confirmText="Excluir"
+        />
+        <ConfirmDialog
+          open={!!massa}
+          onOpenChange={(o) => !o && !processando && setMassa(null)}
+          onConfirm={executarMassa}
+          loading={processando}
+          variant={massa === 'excluir' ? 'danger' : 'warning'}
+          title={massa === 'excluir' ? `Excluir ${selecionadosVisiveis.length} contrato(s)` : massa === 'arquivar' ? `Arquivar ${selecionadosVisiveis.length} contrato(s)` : `Desarquivar ${selecionadosVisiveis.length} contrato(s)`}
+          description={massa === 'excluir'
+            ? 'Os contratos selecionados e todos os documentos e arquivos ligados a eles serão apagados para sempre. Os clientes não são apagados. Esta ação não pode ser desfeita.'
+            : massa === 'arquivar' ? 'Os contratos selecionados vão para a aba Arquivados.' : 'Os contratos selecionados voltam para a lista principal.'}
+          confirmText={massa === 'excluir' ? 'Excluir para sempre' : massa === 'arquivar' ? 'Arquivar' : 'Desarquivar'}
         />
       </div>
       <ImportarContratosLote open={loteOpen} onOpenChange={setLoteOpen} onConcluido={refresh} />
