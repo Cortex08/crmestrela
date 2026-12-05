@@ -12,6 +12,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { uploadPrivateFile } from '@/lib/storage';
 import { cn, friendlyError } from '@/lib/utils';
+import { textoDoWord, MIME_DOCX } from '@/lib/lerWord';
 import { agrupar, chaveNome, classificar, extrairDados, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
 
 /**
@@ -25,8 +26,9 @@ import { agrupar, chaveNome, classificar, extrairDados, montarGrupo, type Catego
 type Etapa = 'escolher' | 'lendo' | 'revisar' | 'salvando' | 'pronto';
 
 /** pasta: caminho da pasta dentro do ZIP ('' para PDF solto); fotos: documento montado com as fotos da pasta */
-interface Arquivo { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; paginas: number; fotos?: boolean }
-interface Entrada { nome: string; pasta: string; bytes: ArrayBuffer; tipo: 'pdf' | 'imagem' }
+/** textoDoWord: PDF escaneado (sem texto) cujos dados foram lidos do Word do mesmo contrato */
+interface Arquivo { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; paginas: number; fotos?: boolean; word?: boolean; texto?: string; textoDoWord?: boolean }
+interface Entrada { nome: string; pasta: string; bytes: ArrayBuffer; tipo: 'pdf' | 'imagem' | 'word' }
 /** arquivo que não entrou: Word (com ou sem PDF igual na pasta), senha, defeito... */
 interface Ignorado { caminho: string; tipo: 'word' | 'senha' | 'defeito' | 'foto' | 'outro'; temPdf?: boolean }
 type Modo = 'proprietarios' | 'misturado';
@@ -104,7 +106,9 @@ const ligarPelaPasta = (lista: Item[], arqs: Arquivo[]): Item[] => {
 
 // "ALEX OLIVEIRA SANTOS ASSINADO.docx.pdf" e "ALEX OLIVEIRA SANTOS ASSINADO.pdf" têm o mesmo nome-base
 const nomeBase = (n: string) => n.toLowerCase().replace(/(\.(pdf|docx?|odt|jpe?g|png))+$/g, '').replace(/[\s_-]+/g, ' ').trim();
-const ehWord = (n: string) => /\.(docx?|odt|rtf)$/i.test(n);
+const ehDocx = (n: string) => /\.docx$/i.test(n);
+// Word antigo (.doc 97-2003), LibreOffice e RTF: não dá para ler aqui
+const ehWord = (n: string) => /\.(doc|odt|rtf)$/i.test(n);
 // impressão digital do texto, para achar o mesmo contrato salvo duas vezes
 const digital = (g: Grupo) => g.paginas.map((p) => p.texto).join(' ').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4000);
 
@@ -113,7 +117,9 @@ const paraProprietario = (g: Grupo, arq: Arquivo): Grupo => {
   const texto = g.paginas.map((p) => p.texto).join('\n');
   const dados = extrairDados(texto, 'proprietario');
   const pastaNome = capitaliza(ultimaPasta(arq.pasta).replace(/[_]+/g, ' ').replace(/\s*[-–(].*$/, '').trim());
-  const nome = dados.nome || nomeDaPasta(arq.pasta) || (pastaNome && !/propriet|contrat|documento/i.test(pastaNome) ? pastaNome : '');
+  // nome da pasta só vale se parecer nome de gente: só letras (sem número) e sem palavras de organização
+  const pastaEhNome = /^[\p{L}' ]{3,}$/u.test(pastaNome) && !/propriet|contrat|document|scan|digitaliz|arquiv|pasta|foto|novo|nova|antig|backup|pdf|word|imove|inquilin|assinad/i.test(pastaNome);
+  const nome = dados.nome || nomeDaPasta(arq.pasta) || (pastaEhNome ? pastaNome : '');
   const { categoria: tipoTexto } = g.semTexto ? { categoria: null } : classificar(texto);
   return {
     ...g, categoria: 'proprietario', dados: { ...dados, nome },
@@ -138,6 +144,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   const [resultado, setResultado] = useState<{ ok: number; erros: string[]; clientesNovos: number }>({ ok: 0, erros: [], clientesNovos: 0 });
   const [arrastando, setArrastando] = useState(false);
   const [ignorados, setIgnorados] = useState<Ignorado[]>([]);
+  const [editando, setEditando] = useState<string | null>(null);
   const [modo, setModo] = useState<Modo>('proprietarios');
   const pdfs = useRef<any[]>([]); // documentos pdf.js abertos (para desenhar as páginas)
   const entrada = useRef<HTMLInputElement>(null);
@@ -166,13 +173,15 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           for (const n of nomes) {
             const pasta = n.includes('/') ? n.slice(0, n.lastIndexOf('/')) : '';
             const nome = n.slice(n.lastIndexOf('/') + 1);
-            if (ehPdf(nome) || ehImagem(nome)) {
-              entradas.push({ nome, pasta, bytes: await zip.files[n].async('arraybuffer'), tipo: ehPdf(nome) ? 'pdf' : 'imagem' });
+            if (ehPdf(nome) || ehImagem(nome) || ehDocx(nome)) {
+              entradas.push({ nome, pasta, bytes: await zip.files[n].async('arraybuffer'), tipo: ehPdf(nome) ? 'pdf' : ehDocx(nome) ? 'word' : 'imagem' });
               setProgresso({ feito: entradas.length, total: nomes.length, texto: `Abrindo ${f.name}` });
             } else ignorados.push({ caminho: n, tipo: ehWord(nome) ? 'word' : 'outro' });
           }
         } else if (ehPdf(f.name) || f.type === 'application/pdf') {
           entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'pdf' });
+        } else if (ehDocx(f.name)) {
+          entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'word' });
         } else if (ehImagem(f.name)) {
           entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'imagem' });
         } else ignorados.push({ caminho: f.name, tipo: ehWord(f.name) ? 'word' : 'outro' });
@@ -180,11 +189,25 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       entradas.sort((x, y) => ordem(x.pasta, y.pasta) || ordem(x.nome, y.nome));
 
       // 2) fotos de contrato: as de cada pasta viram um documento só (páginas na ordem dos nomes)
-      const docs: { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; fotos?: boolean }[] = [];
+      const docs: { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; fotos?: boolean; word?: boolean; texto?: string }[] = [];
       const fotosPorPasta = new Map<string, Entrada[]>();
+      // Word que tem o PDF dele na mesma pasta fica de fora (o PDF costuma ser o assinado); os outros são lidos
+      const pdfsPorPasta = new Set(entradas.filter((e) => e.tipo === 'pdf').map((e) => `${e.pasta}|${nomeBase(e.nome)}`));
+      const textoWordPorNome = new Map<string, string>();
       for (const e of entradas) {
         if (e.tipo === 'pdf') docs.push({ nome: e.nome, pasta: e.pasta, bytes: e.bytes, hash: await sha(e.bytes) });
-        else fotosPorPasta.set(e.pasta, [...(fotosPorPasta.get(e.pasta) || []), e]);
+        else if (e.tipo === 'word') {
+          const caminho = `${e.pasta ? e.pasta + '/' : ''}${e.nome}`;
+          if (pdfsPorPasta.has(`${e.pasta}|${nomeBase(e.nome)}`)) {
+            ignorados.push({ caminho, tipo: 'word', temPdf: true });
+            // guarda o texto: se o PDF for escaneado, os dados saem do Word
+            try { textoWordPorNome.set(`${e.pasta}|${nomeBase(e.nome)}`, await textoDoWord(e.bytes)); } catch { /* sem texto */ }
+            continue;
+          }
+          try {
+            docs.push({ nome: e.nome, pasta: e.pasta, bytes: e.bytes, hash: await sha(e.bytes), word: true, texto: await textoDoWord(e.bytes) });
+          } catch { ignorados.push({ caminho, tipo: 'defeito' }); }
+        } else fotosPorPasta.set(e.pasta, [...(fotosPorPasta.get(e.pasta) || []), e]);
       }
       if (fotosPorPasta.size) {
         const { PDFDocument } = await import('pdf-lib');
@@ -220,6 +243,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       const paginas: Pagina[] = [];
       const abertos: any[] = [];
       for (const d of docs) {
+        if (d.word) { abertos.push(null); arqs.push({ ...d, paginas: 1 }); continue; }
         try {
           const doc = await pdfjs.getDocument({ data: d.bytes.slice(0), isEvalSupported: false }).promise;
           abertos.push(doc);
@@ -231,6 +255,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       const total = arqs.reduce((t, a) => t + a.paginas, 0);
       let feito = 0;
       for (let a = 0; a < abertos.length; a++) {
+        if (arqs[a].word) { paginas.push({ arquivo: a, pagina: 0, texto: arqs[a].texto || '' }); feito++; continue; }
         for (let i = 1; i <= abertos[a].numPages; i++) {
           let texto = '';
           if (!arqs[a].fotos) {
@@ -243,9 +268,15 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         }
       }
       // um Word que já tem o PDF dele na mesma pasta não faz falta; só avisamos dos que existem só em Word
-      const pdfsPorPasta = new Set(entradas.filter((e) => e.tipo === 'pdf').map((e) => `${e.pasta}|${nomeBase(e.nome)}`));
+      // PDF escaneado (sem texto) com o Word do mesmo contrato na pasta: lê os dados do Word, guarda o PDF
+      for (let a = 0; a < arqs.length; a++) {
+        if (arqs[a].word || arqs[a].fotos) continue;
+        const pgs = paginas.filter((x) => x.arquivo === a);
+        const tw = textoWordPorNome.get(`${arqs[a].pasta}|${nomeBase(arqs[a].nome)}`);
+        if (tw && pgs.map((x) => x.texto).join('').replace(/\s/g, '').length < 80) { pgs[0].texto = tw; arqs[a].textoDoWord = true; }
+      }
       for (const ig of ignorados) {
-        if (ig.tipo !== 'word') continue;
+        if (ig.tipo !== 'word' || ig.temPdf) continue;
         const pasta = ig.caminho.includes('/') ? ig.caminho.slice(0, ig.caminho.lastIndexOf('/')) : '';
         ig.temPdf = pdfsPorPasta.has(`${pasta}|${nomeBase(ig.caminho.slice(ig.caminho.lastIndexOf('/') + 1))}`);
       }
@@ -300,7 +331,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   // miniatura da 1ª página de cada contrato (desenhada aos poucos, depois que a lista aparece)
   const desenhar = async (arquivo: number, pagina: number, largura: number) => {
     const doc = pdfs.current[arquivo];
-    if (!doc) return '';
+    if (!doc) return ''; // Word: não tem página para desenhar
     const pg = await doc.getPage(pagina + 1);
     const vp1 = pg.getViewport({ scale: 1 });
     const vp = pg.getViewport({ scale: largura / vp1.width });
@@ -313,7 +344,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     if (etapa !== 'revisar') return;
     let vivo = true;
     (async () => {
-      for (const it of itens) {
+      // só a do contrato aberto para editar (com dezenas de contratos, desenhar todas pesava nos PCs fracos)
+      for (const it of itens.filter((x) => x.id === editando)) {
         if (!vivo) return;
         if (it.thumb) continue;
         const p = it.paginas[0];
@@ -323,7 +355,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     })();
     return () => { vivo = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [etapa, itens.map((i) => i.id).join()]);
+  }, [etapa, editando, itens.map((i) => i.id).join()]);
 
   // páginas de um contrato aberto ("Ver páginas")
   useEffect(() => {
@@ -374,7 +406,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   };
 
   const validos = itens.filter((i) => !i.ignorar);
-  const pendentes = validos.filter((i) => !i.categoria || !i.dados.nome.trim());
+  // só o tipo (inquilino/proprietário) é obrigatório; sem nome o contrato é salvo assim mesmo, para completar depois
+  const pendentes = validos.filter((i) => !i.categoria);
+  const semNome = validos.filter((i) => i.categoria && !i.dados.nome.trim());
   const contagem = useMemo(() => ({
     inq: validos.filter((i) => i.categoria === 'inquilino').length,
     prop: validos.filter((i) => i.categoria === 'proprietario').length,
@@ -382,7 +416,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
 
   // ---------------------------------------------------------------- 3. salvar
   const salvar = async () => {
-    if (pendentes.length) return toast.error('Escolha o tipo e o nome de todos os contratos marcados (ou desmarque os que não quer importar)');
+    if (pendentes.length) return toast.error(`${pendentes.length} contrato(s) sem tipo: escolha Inquilino ou Proprietário (ou desmarque)`);
     setEtapa('salvando');
     const { PDFDocument } = await import('pdf-lib');
     const fontes = new Map<number, any>();
@@ -395,8 +429,13 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       const it = fila[k];
       const arq = arquivos[it.paginas[0].arquivo];
       const cat = it.categoria as Categoria;
-      setProgresso({ feito: k, total: validos.length, texto: `Salvando ${it.dados.nome}` });
+      setProgresso({ feito: k, total: validos.length, texto: `Salvando ${it.dados.nome || arq.nome}` });
       try {
+        let caminho: string;
+        if (arq.word) {
+          // Word: guarda o próprio arquivo (sem converter, para não perder a formatação)
+          caminho = await uploadPrivateFile(new File([arq.bytes], arq.nome, { type: MIME_DOCX }), `contratos/${cat}`);
+        } else {
         // PDF só com as páginas deste contrato
         if (!fontes.has(it.paginas[0].arquivo)) fontes.set(it.paginas[0].arquivo, await PDFDocument.load(arq.bytes, { ignoreEncryption: true }));
         const origem = fontes.get(it.paginas[0].arquivo);
@@ -405,12 +444,13 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         copiadas.forEach((p: any) => novoPdf.addPage(p));
         const bytes = await novoPdf.save();
         const nomeArq = `contrato-${cat}-${chaveNome(it.dados.nome).toLowerCase().replace(/ /g, '-').slice(0, 40) || 'sem-nome'}.pdf`;
-        const caminho = await uploadPrivateFile(new File([bytes], nomeArq, { type: 'application/pdf' }), `contratos/${cat}`);
+        caminho = await uploadPrivateFile(new File([bytes], nomeArq, { type: 'application/pdf' }), `contratos/${cat}`);
+        }
 
         // cliente: acha pelo nome (mesmo tipo) ou cadastra só com o nome
         const chave = chaveNome(it.dados.nome);
-        let cli = cache.find((c) => c.tipo === cat && chaveNome(c.nome) === chave);
-        if (!cli) {
+        let cli: Cliente | null | undefined = chave ? cache.find((c) => c.tipo === cat && chaveNome(c.nome) === chave) : null;
+        if (!cli && chave) {
           const { data, error } = await supabase.from('clients').insert({
             nome: it.dados.nome.trim(), tipo: cat, whatsapp: '', cpf_cnpj: it.dados.cpf || null,
             endereco_imovel: cat === 'inquilino' ? it.dados.endereco || null : null,
@@ -426,6 +466,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         const codigo = `${cat.slice(0, 3).toUpperCase()}-${format(new Date(), 'yyMMdd')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
         const obs = [
           `Importado em lote de "${arq.nome}" (${faixa(it)}). ${marca(arq, it)}`,
+          !cli ? `Sem nome do ${cat === 'inquilino' ? 'inquilino' : 'proprietário'}: completar (arquivo "${arq.nome}").` : '',
           it.dados.outraParte && !outro ? `${cat === 'inquilino' ? 'Proprietário' : 'Outra parte'}${it.donoPasta ? ' (pela pasta)' : ' no contrato'}: ${it.dados.outraParte}` : '',
           arq.pasta ? `Pasta: ${arq.pasta}` : '',
         ].filter(Boolean).join('\n');
@@ -433,7 +474,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           codigo, categoria: cat, pasta: cat,
           tipo: cat === 'inquilino' || /loca[çc][ãa]o/i.test(it.motivo) ? 'locacao' : /intermedia/i.test(it.motivo) ? 'intermediacao' : 'administracao',
           status: 'ativo', status_contrato: 'em_contrato',
-          cliente_id: cli.id,
+          cliente_id: cli?.id ?? null,
           proprietario_vinculado_id: cat === 'inquilino' ? outro?.id ?? null : null,
           inquilino_vinculado_id: cat === 'proprietario' ? outro?.id ?? null : null,
           endereco_imovel: it.dados.endereco || null,
@@ -443,8 +484,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         }).select('id').single();
         if (e2) throw e2;
         await supabase.from('documents').insert({
-          nome: `Contrato ${codigo} – ${it.dados.nome}`, tipo: 'contrato_assinado', categoria: 'contratos', status: 'ativo', pasta: 'contratos',
-          cliente_id: cli.id, contrato_id: contrato.id, endereco: it.dados.endereco || null, url: caminho,
+          nome: `Contrato ${codigo} – ${it.dados.nome || arq.nome}`, tipo: 'contrato_assinado', categoria: 'contratos', status: 'ativo', pasta: 'contratos',
+          cliente_id: cli?.id ?? null, contrato_id: contrato.id, endereco: it.dados.endereco || null, url: caminho,
         });
         ok++;
       } catch (e) {
@@ -466,7 +507,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           <DialogTitle className="flex items-center gap-2"><FileStack className="h-5 w-5" />Importar vários contratos</DialogTitle>
           <DialogDescription>
             {modo === 'proprietarios' && etapa !== 'escolher'
-              ? 'Contratos de proprietário: confira o nome de cada um antes de salvar.'
+              ? 'Contratos de proprietário separados e prontos para salvar.'
               : 'Envie PDFs ou um ZIP com pastas. Você confere tudo antes de salvar.'}
           </DialogDescription>
         </DialogHeader>
@@ -495,11 +536,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             onDrop={(e) => { e.preventDefault(); setArrastando(false); ler(Array.from(e.dataTransfer.files)); }}
           >
             <Upload className="mx-auto mb-3 h-10 w-10 text-muted-foreground" />
-            <p className="font-medium">{arrastando ? 'Solte os arquivos aqui' : 'Clique ou arraste os PDFs ou o ZIP para cá'}</p>
+            <p className="font-medium">{arrastando ? 'Solte os arquivos aqui' : 'Clique ou arraste os PDFs, Words ou o ZIP para cá'}</p>
             <p className="mt-1 text-sm text-muted-foreground">
-              Pode mandar vários PDFs ou um ZIP com pastas dentro: o CRM entra em todas as pastas.
+              Pode mandar vários arquivos (PDF, Word .docx, fotos) ou um ZIP com pastas: o CRM entra em todas as pastas.
             </p>
-            <input ref={entrada} type="file" accept="application/pdf,.pdf,.zip,application/zip,application/x-zip-compressed,image/jpeg,image/png" multiple className="hidden"
+            <input ref={entrada} type="file" accept="application/pdf,.pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.zip,application/zip,application/x-zip-compressed,image/jpeg,image/png" multiple className="hidden"
               onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; ler(f); }} />
           </label>
           </div>
@@ -524,23 +565,24 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               {modo === 'misturado' && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>}
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
               {itens.some((i) => i.duplicadoDe) && <span className="rounded-full bg-muted px-2 py-0.5">{itens.filter((i) => i.duplicadoDe).length} repetidos (desmarcados)</span>}
-              {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} para completar</span>}
+              {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} sem tipo</span>}
+              {semNome.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{semNome.length} sem nome (salvos assim mesmo)</span>}
             </div>
             {ignorados.length > 0 && (() => {
               const soWord = ignorados.filter((x) => x.tipo === 'word' && !x.temPdf);
               const wordComPdf = ignorados.filter((x) => x.tipo === 'word' && x.temPdf);
               const outros = ignorados.filter((x) => x.tipo !== 'word');
-              const motivoOutro = { senha: 'PDF com senha', defeito: 'PDF com defeito', foto: 'foto que não abriu', outro: 'tipo de arquivo que o CRM não lê', word: '' };
+              const motivoOutro = { senha: 'PDF com senha', defeito: 'arquivo com defeito', foto: 'foto que não abriu', outro: 'tipo de arquivo que o CRM não lê', word: '' };
               return (
                 <div className="space-y-1.5 rounded-lg border p-3 text-xs">
                   <p className="font-medium">Arquivos que ficaram de fora ({ignorados.length})</p>
                   {wordComPdf.length > 0 && (
-                    <p className="text-muted-foreground">✓ {wordComPdf.length} arquivo{wordComPdf.length === 1 ? '' : 's'} do Word que já {wordComPdf.length === 1 ? 'tem' : 'têm'} o PDF na mesma pasta: não fazem falta.</p>
+                    <p className="text-muted-foreground">✓ {wordComPdf.length} arquivo{wordComPdf.length === 1 ? '' : 's'} do Word que já {wordComPdf.length === 1 ? 'tem' : 'têm'} o PDF na mesma pasta: usamos o PDF (costuma ser o assinado).</p>
                   )}
                   {soWord.length > 0 && (
                     <details open={soWord.length <= 5}>
                       <summary className="cursor-pointer text-amber-800 dark:text-amber-300">
-                        {soWord.length} contrato{soWord.length === 1 ? '' : 's'} só em Word (sem PDF): abra no Word, salve como PDF e importe de novo.
+                        {soWord.length} arquivo{soWord.length === 1 ? '' : 's'} em formato antigo do Word (.doc) ou outro editor: abra, salve como .docx ou PDF e importe de novo.
                       </summary>
                       <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{soWord.map((x) => <li key={x.caminho}>{x.caminho}</li>)}</ul>
                     </details>
@@ -556,7 +598,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             })()}
             <p className="text-xs text-muted-foreground">
               {modo === 'proprietarios'
-                ? 'Confira o nome do proprietário de cada contrato. Os marcados em vermelho estão sem nome.'
+                ? 'Já está tudo separado e pronto para salvar. Clique em um contrato só se quiser corrigir algo.'
                 : 'Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".'}
             </p>
 
@@ -564,7 +606,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               {itens.map((it, idx) => {
                 const cliente = acharCliente(it.dados.nome, it.categoria);
                 const arq = arquivos[it.paginas[0].arquivo];
-                const falta = !it.ignorar && (!it.categoria || !it.dados.nome.trim());
+                const falta = !it.ignorar && !it.categoria;
                 const pasta = arq?.pasta || '';
                 const pastaAnterior = idx > 0 ? arquivos[itens[idx - 1].paginas[0].arquivo]?.pasta || '' : null;
                 return (
@@ -577,8 +619,24 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                       <input type="checkbox" checked={false} onChange={() => mudar(it.id, { ignorar: false })} className="h-4 w-4" />
                       <span className="truncate">Repetido, não vai ser importado: <b>{arq?.nome}</b> (mesmo contrato de "{it.duplicadoDe}")</span>
                     </label>
+                  ) : editando !== it.id ? (
+                    <div className={cn('flex items-center gap-3 rounded-lg border px-3 py-2 text-sm', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
+                      <input type="checkbox" checked={!it.ignorar} onChange={(e) => mudar(it.id, { ignorar: !e.target.checked })} className="h-4 w-4 shrink-0" aria-label="Importar este contrato" />
+                      <button type="button" onClick={() => setEditando(it.id)} className="grid min-w-0 flex-1 grid-cols-1 gap-x-3 text-left sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1.4fr)_auto]">
+                        <span className={cn('truncate font-medium', !it.dados.nome && 'italic text-muted-foreground')}>
+                          {it.dados.nome || 'Sem nome'}
+                          {modo === 'misturado' && <span className="ml-1.5 text-xs font-normal text-muted-foreground">· {it.categoria ? rotulo[it.categoria] : 'sem tipo'}</span>}
+                        </span>
+                        <span className="truncate text-muted-foreground">{it.dados.endereco || '—'}</span>
+                        <span className="whitespace-nowrap text-muted-foreground">{it.dados.valor ? `R$ ${brl(it.dados.valor)}` : ''}</span>
+                        <span className="truncate text-[11px] text-muted-foreground sm:col-span-3">
+                          {arq?.nome}{arq?.word ? ' (Word)' : ''}{arq?.textoDoWord ? ' · dados lidos do Word' : ''}{it.semTexto ? ' · escaneado' : ''}{it.jaImportado ? ' · já importado antes' : ''}
+                        </span>
+                      </button>
+                      <Button type="button" size="sm" variant="ghost" className="h-7 shrink-0 px-2 text-xs" onClick={() => setEditando(it.id)}>Editar</Button>
+                    </div>
                   ) : (
-                  <div className={cn('rounded-xl border p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
+                  <div className={cn('rounded-xl border border-primary/40 p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
                     <div className="flex gap-3">
                       <div className="hidden w-[84px] shrink-0 sm:block">
                         <div className="aspect-[3/4] overflow-hidden rounded-md border bg-muted">
@@ -591,7 +649,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                             <input type="checkbox" checked={!it.ignorar} onChange={(e) => mudar(it.id, { ignorar: !e.target.checked })} className="h-4 w-4" />
                             Contrato {idx + 1}
                           </label>
-                          <span className="truncate text-xs text-muted-foreground">{arq?.nome} · {faixa(it)}</span>
+                          <span className="truncate text-xs text-muted-foreground">{arq?.nome}{arq?.word ? '' : ` · ${faixa(it)}`}</span>
+                          {arq?.word && <span className="rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] text-blue-700 dark:text-blue-300">Word</span>}
+                          {arq?.textoDoWord && <span className="rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] text-blue-700 dark:text-blue-300">PDF escaneado: dados lidos do Word</span>}
                           {it.jaImportado && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">já importado antes</span>}
                           {it.duplicadoDe && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">repetido: mesmo contrato de "{it.duplicadoDe}"</span>}
                           {it.semTexto && <span className="flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-800 dark:text-amber-300"><AlertTriangle className="h-3 w-3" />escaneado, preencha à mão</span>}
@@ -650,9 +710,10 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                         )}
 
                         <div className="flex flex-wrap gap-1">
-                          <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAberto(aberto === it.id ? null : it.id)}>
+                          <Button type="button" size="sm" className="h-7 px-3 text-xs" onClick={() => { setEditando(null); setAberto(null); }}>Pronto</Button>
+                          {!arq?.word && <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAberto(aberto === it.id ? null : it.id)}>
                             {aberto === it.id ? <ChevronUp className="mr-1 h-3.5 w-3.5" /> : <ChevronDown className="mr-1 h-3.5 w-3.5" />}Ver páginas ({it.paginas.length})
-                          </Button>
+                          </Button>}
                           {idx > 0 && itens[idx - 1].paginas[0].arquivo === it.paginas[0].arquivo && (
                             <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => juntarComAnterior(idx)}>
                               <Merge className="mr-1 h-3.5 w-3.5" />Juntar com o de cima
