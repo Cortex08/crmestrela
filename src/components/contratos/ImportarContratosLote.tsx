@@ -31,7 +31,7 @@ interface Arquivo { nome: string; pasta: string; bytes: ArrayBuffer; hash: strin
 interface Entrada { nome: string; pasta: string; bytes: ArrayBuffer; tipo: 'pdf' | 'imagem' | 'word' }
 /** arquivo que não entrou: Word (com ou sem PDF igual na pasta), senha, defeito... */
 interface Ignorado { caminho: string; tipo: 'word' | 'senha' | 'defeito' | 'foto' | 'outro'; temPdf?: boolean }
-type Modo = 'proprietarios' | 'misturado';
+type Modo = 'proprietarios' | 'inquilinos' | 'misturado';
 interface Item extends Grupo {
   id: string;
   ignorar: boolean;
@@ -129,12 +129,19 @@ const paraProprietario = (g: Grupo, arq: Arquivo): Grupo => {
   };
 };
 
+/** modo "só inquilinos": cada arquivo é um contrato de inquilino; nome pelo LOCATÁRIO, proprietário pelo LOCADOR ou pela pasta */
+const paraInquilino = (g: Grupo): Grupo => {
+  const texto = g.paginas.map((p) => p.texto).join('\n');
+  const dados = extrairDados(texto, 'inquilino');
+  return { ...g, categoria: 'inquilino', dados, motivo: g.semTexto ? 'Escaneado: confira o nome' : 'Contrato de locação' };
+};
+
 const sha = async (buf: ArrayBuffer) => {
   const h = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(h)).slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');
 };
 
-export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { open: boolean; onOpenChange: (o: boolean) => void; onConcluido?: () => void }) => {
+export const ImportarContratosLote = ({ open, onOpenChange, onConcluido, categoriaInicial }: { open: boolean; onOpenChange: (o: boolean) => void; onConcluido?: () => void; categoriaInicial?: 'inquilino' | 'proprietario' }) => {
   const { user } = useAuth();
   const [etapa, setEtapa] = useState<Etapa>('escolher');
   const [arquivos, setArquivos] = useState<Arquivo[]>([]);
@@ -150,6 +157,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   const [modo, setModo] = useState<Modo>('proprietarios');
   const pdfs = useRef<any[]>([]); // documentos pdf.js abertos (para desenhar as páginas)
   const entrada = useRef<HTMLInputElement>(null);
+
+  // abriu pela aba Inquilinos / Proprietários: já começa no modo certo
+  useEffect(() => {
+    if (open && categoriaInicial) setModo(categoriaInicial === 'inquilino' ? 'inquilinos' : 'proprietarios');
+  }, [open, categoriaInicial]);
 
   useEffect(() => {
     if (open) return;
@@ -289,7 +301,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       // só proprietários: cada arquivo é um contrato do proprietário (sem tentar separar nem classificar)
       const grupos = modo === 'proprietarios'
         ? arqs.map((_, a) => paraProprietario(montarGrupo(paginas.filter((p) => p.arquivo === a)), arqs[a]))
-        : agrupar(paginas);
+        : modo === 'inquilinos'
+          ? arqs.map((_, a) => paraInquilino(montarGrupo(paginas.filter((p) => p.arquivo === a))))
+          : agrupar(paginas);
       // já importados antes (mesmo arquivo e mesmas páginas): ficam desmarcados
       const marcas = grupos.map((g) => marca(arqs[g.paginas[0].arquivo], g));
       const jaTem = new Set<string>();
@@ -302,6 +316,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         const doc = arq.nome.match(DOCUMENTO_NAO_CONTRATO);
         if (doc) return `não é contrato (${doc[0].toLowerCase()})`;
         if (modo === 'proprietarios' && /(^|\/)[^/]*inquilin/i.test(semAcento(arq.pasta))) return 'contrato de inquilino (pasta "Inquilinos"): fica para a importação de inquilinos';
+        if (modo === 'inquilinos' && !g.semTexto && classificar(textoDe(g)).categoria === 'proprietario') return 'contrato de proprietário (administração): fica para a importação de proprietários';
         if (arq.fotos && !arq.textoDoWord) return 'fotos: não dá para confirmar que é contrato';
         if (g.semTexto) return /contrat|assinad|loca[çc]|propriet|inquilin/i.test(arq.nome) ? undefined : 'escaneado sem texto e sem "contrato" no nome';
         if (!pareceContrato(textoDe(g))) return 'não parece contrato (não tem cláusulas nem as partes)';
@@ -347,7 +362,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           if (g !== melhor) { g.duplicadoDe = nomeMelhor; g.ignorar = true; }
         }
       }
-      setItens(modo === 'proprietarios' ? lista : ligarPelaPasta(lista, arqs));
+      setItens(modo === 'proprietarios' ? lista
+        : modo === 'inquilinos'
+          // o LOCADOR escrito no contrato vale mais que o nome da pasta
+          ? ligarPelaPasta(lista, arqs).map((it, k) => (lista[k].dados.outraParte ? { ...it, donoPasta: undefined, dados: { ...it.dados, outraParte: lista[k].dados.outraParte } } : it))
+          : ligarPelaPasta(lista, arqs));
       const { data: cls } = await supabase.from('clients').select('id, nome, tipo').in('tipo', ['inquilino', 'proprietario']).limit(5000);
       setClientes((cls || []) as Cliente[]);
       setEtapa('revisar');
@@ -539,8 +558,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><FileStack className="h-5 w-5" />Importar vários contratos</DialogTitle>
           <DialogDescription>
-            {modo === 'proprietarios' && etapa !== 'escolher'
-              ? 'Contratos de proprietário separados e prontos para salvar.'
+            {modo !== 'misturado' && etapa !== 'escolher'
+              ? `Contratos de ${modo === 'inquilinos' ? 'inquilino' : 'proprietário'} separados e prontos para salvar.`
               : 'Envie PDFs ou um ZIP com pastas. Você confere tudo antes de salvar.'}
           </DialogDescription>
         </DialogHeader>
@@ -549,8 +568,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           <div className="space-y-3">
           <div>
             <p className="mb-1.5 text-sm font-medium">O que tem nesses arquivos?</p>
-            <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+            <div role="radiogroup" className="grid gap-2 sm:grid-cols-3">
               {([
+                ['inquilinos', 'Só contratos de inquilino', 'Cada arquivo é um contrato de locação. O nome sai do LOCATÁRIO e o proprietário do LOCADOR ou da pasta.'],
                 ['proprietarios', 'Só contratos de proprietário', 'Cada arquivo é um contrato. Entra tudo como proprietário, com o nome pelo contrato ou pela pasta.'],
                 ['misturado', 'Inquilinos e proprietários misturados', 'O CRM separa os contratos dentro dos PDFs e diz de quem é cada um.'],
               ] as const).map(([v, t, d]) => (
@@ -595,9 +615,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
               <b>{validos.length} contrato{validos.length === 1 ? '' : 's'} para importar</b>
               <span className="text-muted-foreground">de {arquivos.length} arquivo{arquivos.length === 1 ? '' : 's'} lido{arquivos.length === 1 ? '' : 's'}:</span>
-              {modo === 'misturado' && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>}
-              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
-              {deFora.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{deFora.length} ficaram de fora (não são contratos ou são repetidos)</span>}
+              {modo !== 'proprietarios' && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>}
+              {modo !== 'inquilinos' && <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>}
+              {deFora.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{deFora.length} {deFora.length === 1 ? 'ficou' : 'ficaram'} de fora</span>}
               {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} sem tipo</span>}
               {semNome.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{semNome.length} sem nome (salvos assim mesmo)</span>}
             </div>
@@ -630,7 +650,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               );
             })()}
             <p className="text-xs text-muted-foreground">
-              {modo === 'proprietarios'
+              {modo !== 'misturado'
                 ? 'Já está tudo separado e pronto para salvar. Clique em um contrato só se quiser corrigir algo.'
                 : 'Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".'}
             </p>
@@ -639,7 +659,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               const grupos = new Map<string, Item[]>();
               for (const it of deFora) {
                 const k = it.duplicadoDe ? 'Versões repetidas do mesmo contrato (ficou a assinada)'
-                  : /inquilino/.test(it.fora!) ? 'Contratos de inquilino'
+                  : /contrato de inquilino/.test(it.fora!) ? 'Contratos de inquilino'
+                  : /contrato de propriet/.test(it.fora!) ? 'Contratos de proprietário'
                   : /fotos/.test(it.fora!) ? 'Fotos (documentos)'
                   : 'Não são contratos (comprovantes, contas, documentos)';
                 grupos.set(k, [...(grupos.get(k) || []), it]);

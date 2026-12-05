@@ -311,7 +311,7 @@ const Contratos = () => {
         <div className="space-y-4">
           {canCreate('contratos') && (
             <div className="flex flex-wrap justify-end gap-2">
-              <Button variant="outline" onClick={() => setLoteOpen(true)}><FileStack className="mr-2 h-4 w-4" />Importar vários (PDF)</Button>
+              <Button variant="outline" onClick={() => setLoteOpen(true)}><FileStack className="mr-2 h-4 w-4" />{activeTab === 'inquilino' ? 'Importar inquilinos (PDF)' : activeTab === 'proprietario' ? 'Importar proprietários (PDF)' : 'Importar vários (PDF)'}</Button>
               <Button onClick={openNew}><Plus className="mr-2 h-4 w-4" />Novo Contrato</Button>
             </div>
           )}
@@ -541,7 +541,8 @@ const Contratos = () => {
           confirmText={massa === 'excluir' ? 'Excluir para sempre' : massa === 'arquivar' ? 'Arquivar' : 'Desarquivar'}
         />
       </div>
-      <ImportarContratosLote open={loteOpen} onOpenChange={setLoteOpen} onConcluido={refresh} />
+      <ImportarContratosLote open={loteOpen} onOpenChange={setLoteOpen} onConcluido={refresh}
+          categoriaInicial={activeTab === 'inquilino' || activeTab === 'proprietario' ? activeTab : undefined} />
     </DashboardLayout>
   );
 };
