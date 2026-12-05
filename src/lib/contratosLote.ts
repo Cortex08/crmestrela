@@ -105,10 +105,15 @@ export const classificar = (texto: string): { categoria: Categoria | null; motiv
 
 // ---------------------------------------------------------------- dados
 const FIM_NOME = '(?=,|\\s+(?:brasileir|portador|inscrit|residente|domiciliad|solteir|casad|divorciad|viuv|maior|RG|R\\.G|CPF|C\\.P\\.F|CNPJ|nacionalidade|estado civil|profiss)|\\n|$)';
+// texto que vem depois de "LOCADOR:" mas não é nome de pessoa ("representado pela administradora...")
+const NAO_E_NOME = /\b(representad|administrador|imobili[aá]ri|estrela de davi|ltda|eireli|me\b|s\/?a\b|conforme|procura[cç]|abaixo|qualificad|assinad|identificad|denominad|neste ato|empresa)/i;
+export const pareceNomeDePessoa = (n: string) => !!n && n.split(/\s+/).length >= 2 && !NAO_E_NOME.test(n);
+const soPessoa = (n: string) => (pareceNomeDePessoa(n) ? n : '');
+
 const nomeDepoisDoRotulo = (t: string, rotulos: string) => {
   const re = new RegExp(`(?:${rotulos})\\s*(?:\\(A\\)|\\(ES\\)|\\(S\\))?\\s*[:\\-–]\\s*(?:Sr\\.?\\s*|Sra\\.?\\s*)?([A-Za-zÀ-ÿ'.\\s]{5,90}?)${FIM_NOME}`, 'i');
   const m = t.match(re);
-  return m ? limparNome(m[1]) : '';
+  return m ? soPessoa(limparNome(m[1])) : '';
 };
 // "FULANO DE TAL, brasileiro, ..., doravante denominado LOCATÁRIO": pega o nome mais próximo ANTES do rótulo
 const nomeAntesDoRotulo = (t: string, rotulos: string) => {
@@ -116,7 +121,8 @@ const nomeAntesDoRotulo = (t: string, rotulos: string) => {
   for (const m of t.matchAll(re)) {
     const janela = t.slice(Math.max(0, (m.index ?? 0) - 450), m.index);
     const nomes = [...janela.matchAll(/([A-ZÀ-Ú][A-ZÀ-Ú'.]+(?:\s+[A-ZÀ-Ú'.]+){1,7})\s*,/g)];
-    if (nomes.length) return limparNome(nomes[nomes.length - 1][1]);
+    const n = nomes.length ? soPessoa(limparNome(nomes[nomes.length - 1][1])) : '';
+    if (n) return n;
   }
   return '';
 };

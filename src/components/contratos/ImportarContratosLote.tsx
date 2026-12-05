@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { addMonths, format, parseISO } from 'date-fns';
 import { toast } from 'sonner';
 import {
-  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FileStack, FileText, Loader2, Merge, Scissors, Trash2, Upload, UserCheck, UserPlus,
+  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FileStack, FileText, Loader2, Merge, Scissors, Trash2, Upload, UserCheck, UserPlus, FolderOpen,
 } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -24,12 +24,16 @@ import { agrupar, chaveNome, montarGrupo, type Categoria, type Grupo, type Pagin
 
 type Etapa = 'escolher' | 'lendo' | 'revisar' | 'salvando' | 'pronto';
 
-interface Arquivo { nome: string; bytes: ArrayBuffer; hash: string; paginas: number }
+/** pasta: caminho da pasta dentro do ZIP ('' para PDF solto); fotos: documento montado com as fotos da pasta */
+interface Arquivo { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; paginas: number; fotos?: boolean }
+interface Entrada { nome: string; pasta: string; bytes: ArrayBuffer; tipo: 'pdf' | 'imagem' }
 interface Item extends Grupo {
   id: string;
   ignorar: boolean;
   jaImportado: boolean;
   thumb?: string;
+  /** proprietário da pasta (para ligar os contratos de inquilino da mesma pasta) */
+  donoPasta?: string;
 }
 interface Cliente { id: string; nome: string; tipo: string }
 
@@ -53,6 +57,45 @@ const carregarPdfjs = async () => {
   return pdfjs;
 };
 
+const ordem = new Intl.Collator('pt-BR', { numeric: true, sensitivity: 'base' }).compare;
+const ultimaPasta = (p: string) => p.split('/').filter(Boolean).pop() || '';
+const ehImagem = (n: string) => /\.(jpe?g|png)$/i.test(n);
+const ehPdf = (n: string) => /\.pdf$/i.test(n);
+const lixo = (n: string) => /(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db|desktop\.ini)(\/|$)|(^|\/)\._/i.test(n);
+// nome de pasta que parece nome de pessoa ("JOSE CARLOS PEREIRA", "Maria da Silva - contratos")
+const nomeDaPasta = (p: string) => {
+  const n = ultimaPasta(p).replace(/[_]+/g, ' ').replace(/\s*[-–(].*$/, '').replace(/\b(contratos?|propriet[aá]ri[oa]|docs?|documentos?)\b/gi, '').replace(/\s+/g, ' ').trim();
+  return /^[\p{L}' ]+$/u.test(n) && n.split(' ').length >= 2 ? n : '';
+};
+
+/**
+ * Pastas de proprietário: o contrato de proprietário da pasta (ou o nome da pasta, se parecer nome de
+ * pessoa) vira o "dono" dela, e os contratos de inquilino dessa pasta (e das subpastas) ficam ligados a ele.
+ */
+const prefixos = (p: string) => { const s = p.split('/').filter(Boolean); return s.map((_, i) => s.slice(0, i + 1).join('/')); };
+const ligarPelaPasta = (lista: Item[], arqs: Arquivo[]): Item[] => {
+  const pastaDe = (it: Item) => arqs[it.paginas[0].arquivo]?.pasta || '';
+  const donos = new Map<string, string>();
+  for (const it of lista) {
+    const pasta = pastaDe(it);
+    if (pasta && it.categoria === 'proprietario' && it.dados.nome && !donos.has(pasta)) donos.set(pasta, it.dados.nome);
+  }
+  const donoDe = (pasta: string) => {
+    const ps = prefixos(pasta);
+    for (const x of [...ps].reverse()) if (donos.has(x)) return donos.get(x)!; // contrato de proprietário na pasta ou acima
+    for (const x of ps) { const n = nomeDaPasta(x); if (n) return n; } // senão, a pasta mais de fora com nome de pessoa
+    return '';
+  };
+  return lista.map((it) => {
+    const dono = donoDe(pastaDe(it));
+    if (!dono) return it;
+    if (it.categoria === 'proprietario' && !it.dados.nome) return { ...it, dados: { ...it.dados, nome: dono }, motivo: `${it.motivo} · nome pela pasta` };
+    // contrato de inquilino guardado na pasta do proprietário: a pasta diz de quem é o imóvel
+    if (it.categoria === 'inquilino') return { ...it, donoPasta: dono, dados: { ...it.dados, outraParte: dono } };
+    return it;
+  });
+};
+
 const sha = async (buf: ArrayBuffer) => {
   const h = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(h)).slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -69,6 +112,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   const [miniPaginas, setMiniPaginas] = useState<Record<string, string>>({});
   const [resultado, setResultado] = useState<{ ok: number; erros: string[]; clientesNovos: number }>({ ok: 0, erros: [], clientesNovos: 0 });
   const [arrastando, setArrastando] = useState(false);
+  const [ignorados, setIgnorados] = useState<string[]>([]);
   const pdfs = useRef<any[]>([]); // documentos pdf.js abertos (para desenhar as páginas)
   const entrada = useRef<HTMLInputElement>(null);
 
@@ -81,34 +125,98 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
 
   // ---------------------------------------------------------------- 1. ler os PDFs
   const ler = async (files: File[]) => {
-    const lista = files.filter((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
-    if (!lista.length) return toast.error('Escolha arquivos PDF');
+    if (!files.length) return;
     setEtapa('lendo');
+    setProgresso({ feito: 0, total: 0, texto: 'Abrindo os arquivos' });
+    const ignorados: string[] = [];
     try {
+      // 1) junta tudo o que veio: PDFs soltos e o conteúdo dos ZIPs (entrando em todas as pastas)
+      const entradas: Entrada[] = [];
+      for (const f of files) {
+        if (/\.zip$/i.test(f.name) || f.type.includes('zip')) {
+          const JSZip = (await import('jszip')).default;
+          const zip = await JSZip.loadAsync(await f.arrayBuffer());
+          const nomes = Object.keys(zip.files).filter((n) => !zip.files[n].dir && !lixo(n));
+          for (const n of nomes) {
+            const pasta = n.includes('/') ? n.slice(0, n.lastIndexOf('/')) : '';
+            const nome = n.slice(n.lastIndexOf('/') + 1);
+            if (ehPdf(nome) || ehImagem(nome)) {
+              entradas.push({ nome, pasta, bytes: await zip.files[n].async('arraybuffer'), tipo: ehPdf(nome) ? 'pdf' : 'imagem' });
+              setProgresso({ feito: entradas.length, total: nomes.length, texto: `Abrindo ${f.name}` });
+            } else ignorados.push(`${n} (só PDF e fotos são lidos)`);
+          }
+        } else if (ehPdf(f.name) || f.type === 'application/pdf') {
+          entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'pdf' });
+        } else if (ehImagem(f.name)) {
+          entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'imagem' });
+        } else ignorados.push(`${f.name} (só PDF, fotos e ZIP)`);
+      }
+      entradas.sort((x, y) => ordem(x.pasta, y.pasta) || ordem(x.nome, y.nome));
+
+      // 2) fotos de contrato: as de cada pasta viram um documento só (páginas na ordem dos nomes)
+      const docs: { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; fotos?: boolean }[] = [];
+      const fotosPorPasta = new Map<string, Entrada[]>();
+      for (const e of entradas) {
+        if (e.tipo === 'pdf') docs.push({ nome: e.nome, pasta: e.pasta, bytes: e.bytes, hash: await sha(e.bytes) });
+        else fotosPorPasta.set(e.pasta, [...(fotosPorPasta.get(e.pasta) || []), e]);
+      }
+      if (fotosPorPasta.size) {
+        const { PDFDocument } = await import('pdf-lib');
+        for (const [pasta, fotos] of fotosPorPasta) {
+          const pdf = await PDFDocument.create();
+          const bytesJuntos: Uint8Array[] = [];
+          for (const ft of fotos) {
+            try {
+              const img = /\.png$/i.test(ft.nome) ? await pdf.embedPng(ft.bytes) : await pdf.embedJpg(ft.bytes);
+              const esc = Math.min(1, 1240 / Math.max(img.width, img.height));
+              const pg = pdf.addPage([img.width * esc, img.height * esc]);
+              pg.drawImage(img, { x: 0, y: 0, width: img.width * esc, height: img.height * esc });
+              bytesJuntos.push(new Uint8Array(ft.bytes));
+            } catch { ignorados.push(`${pasta ? pasta + '/' : ''}${ft.nome} (foto que não deu para abrir)`); }
+          }
+          if (!pdf.getPageCount()) continue;
+          const tudo = new Uint8Array(bytesJuntos.reduce((t, b) => t + b.length, 0));
+          bytesJuntos.reduce((o, b) => { tudo.set(b, o); return o + b.length; }, 0);
+          const saida = await pdf.save();
+          docs.push({ nome: `Fotos (${fotos.length})`, pasta, bytes: saida.buffer.slice(saida.byteOffset, saida.byteOffset + saida.byteLength) as ArrayBuffer, hash: await sha(tudo.buffer), fotos: true });
+        }
+        docs.sort((x, y) => ordem(x.pasta, y.pasta) || ordem(x.nome, y.nome));
+      }
+      if (!docs.length) {
+        toast.error(ignorados.length ? 'Não achei PDF nem foto de contrato nesses arquivos' : 'Escolha arquivos PDF ou ZIP');
+        setEtapa('escolher');
+        return;
+      }
+
+      // 3) abre cada PDF e lê o texto de cada página
       const pdfjs = await carregarPdfjs();
       const arqs: Arquivo[] = [];
       const paginas: Pagina[] = [];
-      let total = 0;
       const abertos: any[] = [];
-      for (const f of lista) {
-        const bytes = await f.arrayBuffer();
-        const doc = await pdfjs.getDocument({ data: bytes.slice(0), isEvalSupported: false }).promise;
-        abertos.push(doc);
-        arqs.push({ nome: f.name, bytes, hash: await sha(bytes), paginas: doc.numPages });
-        total += doc.numPages;
+      for (const d of docs) {
+        try {
+          const doc = await pdfjs.getDocument({ data: d.bytes.slice(0), isEvalSupported: false }).promise;
+          abertos.push(doc);
+          arqs.push({ ...d, paginas: doc.numPages });
+        } catch (e: any) {
+          ignorados.push(`${d.pasta ? d.pasta + '/' : ''}${d.nome} (${/password/i.test(String(e?.message)) ? 'tem senha' : 'PDF com defeito'})`);
+        }
       }
+      const total = arqs.reduce((t, a) => t + a.paginas, 0);
       let feito = 0;
       for (let a = 0; a < abertos.length; a++) {
         for (let i = 1; i <= abertos[a].numPages; i++) {
-          const pg = await abertos[a].getPage(i);
-          const c = await pg.getTextContent();
           let texto = '';
-          for (const it of c.items as any[]) texto += (it.str ?? '') + (it.hasEOL ? '\n' : ' ');
+          if (!arqs[a].fotos) {
+            const c = await (await abertos[a].getPage(i)).getTextContent();
+            for (const it of c.items as any[]) texto += (it.str ?? '') + (it.hasEOL ? '\n' : ' ');
+          }
           paginas.push({ arquivo: a, pagina: i - 1, texto });
           feito++;
-          if (feito % 3 === 0 || feito === total) setProgresso({ feito, total, texto: `Lendo ${arqs[a].nome}` });
+          if (feito % 3 === 0 || feito === total) setProgresso({ feito, total, texto: `Lendo ${arqs[a].pasta ? arqs[a].pasta + '/' : ''}${arqs[a].nome}` });
         }
       }
+      setIgnorados(ignorados);
       pdfs.current = abertos;
       setArquivos(arqs);
 
@@ -116,12 +224,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       // já importados antes (mesmo arquivo e mesmas páginas): ficam desmarcados
       const marcas = grupos.map((g) => marca(arqs[g.paginas[0].arquivo], g));
       const jaTem = new Set<string>();
-      for (const h of new Set(arqs.map((x) => x.hash))) {
-        const { data: existentes } = await supabase.from('contracts').select('observacoes').ilike('observacoes', `%[lote:${h}:%`);
-        (existentes || []).forEach((c: any) => marcas.forEach((m) => { if (c.observacoes?.includes(m)) jaTem.add(m); }));
-      }
+      const { data: existentes } = await supabase.from('contracts').select('observacoes').ilike('observacoes', '%[lote:%').limit(20000);
+      (existentes || []).forEach((c: any) => marcas.forEach((m) => { if (c.observacoes?.includes(m)) jaTem.add(m); }));
 
-      setItens(grupos.map((g, k) => ({ ...g, id: `g${k}-${Date.now()}`, ignorar: jaTem.has(marcas[k]), jaImportado: jaTem.has(marcas[k]) })));
+      const lista: Item[] = grupos.map((g, k) => ({ ...g, id: `g${k}-${Date.now()}`, ignorar: jaTem.has(marcas[k]), jaImportado: jaTem.has(marcas[k]) }));
+      setItens(ligarPelaPasta(lista, arqs));
       const { data: cls } = await supabase.from('clients').select('id, nome, tipo').in('tipo', ['inquilino', 'proprietario']).limit(5000);
       setClientes((cls || []) as Cliente[]);
       setEtapa('revisar');
@@ -178,7 +285,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   }, [aberto]);
 
   // ---------------------------------------------------------------- 2. ajustes na revisão
-  const mudar = (id: string, patch: Partial<Item>) => setItens((l) => l.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  // trocar o tipo (ex.: contrato escaneado marcado à mão como inquilino) refaz a ligação com o proprietário da pasta
+  const mudar = (id: string, patch: Partial<Item>) => setItens((l) => {
+    const nova = l.map((x) => (x.id === id ? { ...x, ...patch, ...(patch.categoria ? { donoPasta: undefined } : {}) } : x));
+    return patch.categoria ? ligarPelaPasta(nova, arquivos) : nova;
+  });
   const mudarDados = (id: string, patch: Partial<Grupo['dados']>) => setItens((l) => l.map((x) => (x.id === id ? { ...x, dados: { ...x.dados, ...patch } } : x)));
   const refazer = (paginas: Pagina[], base: Partial<Item> = {}): Item => ({ ...montarGrupo(paginas), id: `g${Math.random().toString(36).slice(2)}`, ignorar: false, jaImportado: false, ...base });
 
@@ -187,7 +298,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     const a = l[idx - 1], b = l[idx];
     if (!a || !b || a.paginas[0].arquivo !== b.paginas[0].arquivo) return l;
     const novo = refazer([...a.paginas, ...b.paginas], { categoria: a.categoria ?? undefined });
-    return [...l.slice(0, idx - 1), { ...novo, categoria: a.categoria ?? novo.categoria }, ...l.slice(idx + 1)];
+    return ligarPelaPasta([...l.slice(0, idx - 1), { ...novo, categoria: a.categoria ?? novo.categoria }, ...l.slice(idx + 1)], arquivos);
   });
   /** começa outro contrato a partir desta página */
   const dividirEm = (idx: number, pos: number) => setItens((l) => {
@@ -195,7 +306,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     if (!it || pos <= 0 || pos >= it.paginas.length) return l;
     const a = refazer(it.paginas.slice(0, pos)), b = refazer(it.paginas.slice(pos));
     setAberto(null);
-    return [...l.slice(0, idx), a, b, ...l.slice(idx + 1)];
+    return ligarPelaPasta([...l.slice(0, idx), a, b, ...l.slice(idx + 1)], arquivos);
   });
 
   const acharCliente = (nome: string, tipo: Categoria | null) => {
@@ -220,8 +331,10 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     const cache = [...clientes];
     let ok = 0, novos = 0;
     const erros: string[] = [];
-    for (let k = 0; k < validos.length; k++) {
-      const it = validos[k];
+    // proprietários primeiro: assim o inquilino da mesma pasta já acha o proprietário (mesmo que cadastrado agora)
+    const fila = [...validos].sort((a, b) => (a.categoria === 'proprietario' ? 0 : 1) - (b.categoria === 'proprietario' ? 0 : 1));
+    for (let k = 0; k < fila.length; k++) {
+      const it = fila[k];
       const arq = arquivos[it.paginas[0].arquivo];
       const cat = it.categoria as Categoria;
       setProgresso({ feito: k, total: validos.length, texto: `Salvando ${it.dados.nome}` });
@@ -255,7 +368,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         const codigo = `${cat.slice(0, 3).toUpperCase()}-${format(new Date(), 'yyMMdd')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
         const obs = [
           `Importado em lote de "${arq.nome}" (${faixa(it)}). ${marca(arq, it)}`,
-          it.dados.outraParte && !outro ? `${cat === 'inquilino' ? 'Proprietário/locador' : 'Outra parte'} no contrato: ${it.dados.outraParte}` : '',
+          it.dados.outraParte && !outro ? `${cat === 'inquilino' ? 'Proprietário' : 'Outra parte'}${it.donoPasta ? ' (pela pasta)' : ' no contrato'}: ${it.dados.outraParte}` : '',
+          arq.pasta ? `Pasta: ${arq.pasta}` : '',
         ].filter(Boolean).join('\n');
         const { data: contrato, error: e2 } = await supabase.from('contracts').insert({
           codigo, categoria: cat, pasta: cat,
@@ -293,7 +407,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><FileStack className="h-5 w-5" />Importar vários contratos</DialogTitle>
           <DialogDescription>
-            Envie um ou mais PDFs com vários contratos dentro. O CRM separa cada contrato e diz se é de inquilino ou de proprietário. Você confere antes de salvar.
+            Envie PDFs ou um ZIP com pastas. O CRM separa cada contrato e diz se é de inquilino ou de proprietário. Você confere antes de salvar.
           </DialogDescription>
         </DialogHeader>
 
@@ -305,9 +419,12 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             onDrop={(e) => { e.preventDefault(); setArrastando(false); ler(Array.from(e.dataTransfer.files)); }}
           >
             <Upload className="mx-auto mb-3 h-10 w-10 text-muted-foreground" />
-            <p className="font-medium">{arrastando ? 'Solte os PDFs aqui' : 'Clique ou arraste os PDFs para cá'}</p>
-            <p className="mt-1 text-sm text-muted-foreground">Pode mandar vários arquivos de uma vez, cada um com vários contratos.</p>
-            <input ref={entrada} type="file" accept="application/pdf,.pdf" multiple className="hidden"
+            <p className="font-medium">{arrastando ? 'Solte os arquivos aqui' : 'Clique ou arraste os PDFs ou o ZIP para cá'}</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Pode mandar vários PDFs ou um ZIP com pastas dentro: o CRM entra em todas as pastas.
+              Numa pasta de proprietário, os contratos de inquilino dela ficam ligados a ele.
+            </p>
+            <input ref={entrada} type="file" accept="application/pdf,.pdf,.zip,application/zip,application/x-zip-compressed,image/jpeg,image/png" multiple className="hidden"
               onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; ler(f); }} />
           </label>
         )}
@@ -332,6 +449,12 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
               {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} para completar</span>}
             </div>
+            {ignorados.length > 0 && (
+              <details className="rounded-lg border p-2 text-xs">
+                <summary className="cursor-pointer text-muted-foreground">{ignorados.length} arquivo{ignorados.length === 1 ? '' : 's'} não lido{ignorados.length === 1 ? '' : 's'} (ver quais)</summary>
+                <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{ignorados.map((x) => <li key={x}>{x}</li>)}</ul>
+              </details>
+            )}
             <p className="text-xs text-muted-foreground">
               Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".
             </p>
@@ -341,8 +464,14 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                 const cliente = acharCliente(it.dados.nome, it.categoria);
                 const arq = arquivos[it.paginas[0].arquivo];
                 const falta = !it.ignorar && (!it.categoria || !it.dados.nome.trim());
+                const pasta = arq?.pasta || '';
+                const pastaAnterior = idx > 0 ? arquivos[itens[idx - 1].paginas[0].arquivo]?.pasta || '' : null;
                 return (
-                  <li key={it.id} className={cn('rounded-xl border p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
+                  <li key={it.id} className="list-none space-y-2">
+                  {pasta && pasta !== pastaAnterior && (
+                    <p className="flex items-center gap-1.5 pt-2 text-sm font-semibold"><FolderOpen className="h-4 w-4 text-amber-600" />{pasta}</p>
+                  )}
+                  <div className={cn('rounded-xl border p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
                     <div className="flex gap-3">
                       <div className="hidden w-[84px] shrink-0 sm:block">
                         <div className="aspect-[3/4] overflow-hidden rounded-md border bg-muted">
@@ -408,7 +537,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                         </div>
                         {it.dados.outraParte && (
                           <p className="text-[11px] text-muted-foreground">
-                            {it.categoria === 'inquilino' ? 'Proprietário/locador' : 'Outra parte'} no contrato: <b>{it.dados.outraParte}</b>
+                            {it.categoria === 'inquilino' ? 'Proprietário' : 'Outra parte'}{it.donoPasta ? ' (pela pasta)' : ' no contrato'}: <b>{it.dados.outraParte}</b>
                           </p>
                         )}
 
@@ -445,6 +574,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                         )}
                       </div>
                     </div>
+                  </div>
                   </li>
                 );
               })}
