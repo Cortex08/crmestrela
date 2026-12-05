@@ -12,7 +12,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { uploadPrivateFile } from '@/lib/storage';
 import { cn, friendlyError } from '@/lib/utils';
-import { agrupar, chaveNome, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
+import { agrupar, chaveNome, classificar, extrairDados, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
 
 /**
  * "Importar vários contratos": a pessoa joga um ou mais PDFs com vários contratos dentro.
@@ -27,6 +27,9 @@ type Etapa = 'escolher' | 'lendo' | 'revisar' | 'salvando' | 'pronto';
 /** pasta: caminho da pasta dentro do ZIP ('' para PDF solto); fotos: documento montado com as fotos da pasta */
 interface Arquivo { nome: string; pasta: string; bytes: ArrayBuffer; hash: string; paginas: number; fotos?: boolean }
 interface Entrada { nome: string; pasta: string; bytes: ArrayBuffer; tipo: 'pdf' | 'imagem' }
+/** arquivo que não entrou: Word (com ou sem PDF igual na pasta), senha, defeito... */
+interface Ignorado { caminho: string; tipo: 'word' | 'senha' | 'defeito' | 'foto' | 'outro'; temPdf?: boolean }
+type Modo = 'proprietarios' | 'misturado';
 interface Item extends Grupo {
   id: string;
   ignorar: boolean;
@@ -34,6 +37,8 @@ interface Item extends Grupo {
   thumb?: string;
   /** proprietário da pasta (para ligar os contratos de inquilino da mesma pasta) */
   donoPasta?: string;
+  /** o mesmo contrato apareceu antes (ex.: "X.docx.pdf" e "X.pdf"): vem desmarcado */
+  duplicadoDe?: string;
 }
 interface Cliente { id: string; nome: string; tipo: string }
 
@@ -63,9 +68,10 @@ const ehImagem = (n: string) => /\.(jpe?g|png)$/i.test(n);
 const ehPdf = (n: string) => /\.pdf$/i.test(n);
 const lixo = (n: string) => /(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db|desktop\.ini)(\/|$)|(^|\/)\._/i.test(n);
 // nome de pasta que parece nome de pessoa ("JOSE CARLOS PEREIRA", "Maria da Silva - contratos")
+const capitaliza = (s: string) => s.toLowerCase().replace(/(^|\s)(\p{L})/gu, (_, a, b) => a + b.toUpperCase()).replace(/\s(Da|De|Do|Das|Dos|E)\s/g, (m) => m.toLowerCase());
 const nomeDaPasta = (p: string) => {
   const n = ultimaPasta(p).replace(/[_]+/g, ' ').replace(/\s*[-–(].*$/, '').replace(/\b(contratos?|propriet[aá]ri[oa]|docs?|documentos?)\b/gi, '').replace(/\s+/g, ' ').trim();
-  return /^[\p{L}' ]+$/u.test(n) && n.split(' ').length >= 2 ? n : '';
+  return /^[\p{L}' ]+$/u.test(n) && n.split(' ').length >= 2 ? capitaliza(n) : '';
 };
 
 /**
@@ -96,6 +102,25 @@ const ligarPelaPasta = (lista: Item[], arqs: Arquivo[]): Item[] => {
   });
 };
 
+// "ALEX OLIVEIRA SANTOS ASSINADO.docx.pdf" e "ALEX OLIVEIRA SANTOS ASSINADO.pdf" têm o mesmo nome-base
+const nomeBase = (n: string) => n.toLowerCase().replace(/(\.(pdf|docx?|odt|jpe?g|png))+$/g, '').replace(/[\s_-]+/g, ' ').trim();
+const ehWord = (n: string) => /\.(docx?|odt|rtf)$/i.test(n);
+// impressão digital do texto, para achar o mesmo contrato salvo duas vezes
+const digital = (g: Grupo) => g.paginas.map((p) => p.texto).join(' ').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4000);
+
+/** modo "só proprietários": o contrato é do proprietário; nome pelo texto (LOCADOR/PROPRIETÁRIO) ou pela pasta */
+const paraProprietario = (g: Grupo, arq: Arquivo): Grupo => {
+  const texto = g.paginas.map((p) => p.texto).join('\n');
+  const dados = extrairDados(texto, 'proprietario');
+  const pastaNome = capitaliza(ultimaPasta(arq.pasta).replace(/[_]+/g, ' ').replace(/\s*[-–(].*$/, '').trim());
+  const nome = dados.nome || nomeDaPasta(arq.pasta) || (pastaNome && !/propriet|contrat|documento/i.test(pastaNome) ? pastaNome : '');
+  const { categoria: tipoTexto } = g.semTexto ? { categoria: null } : classificar(texto);
+  return {
+    ...g, categoria: 'proprietario', dados: { ...dados, nome },
+    motivo: g.semTexto ? 'Escaneado: confira o nome' : tipoTexto === 'inquilino' ? 'Contrato de locação com o proprietário' : 'Contrato de administração',
+  };
+};
+
 const sha = async (buf: ArrayBuffer) => {
   const h = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(h)).slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -112,7 +137,8 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   const [miniPaginas, setMiniPaginas] = useState<Record<string, string>>({});
   const [resultado, setResultado] = useState<{ ok: number; erros: string[]; clientesNovos: number }>({ ok: 0, erros: [], clientesNovos: 0 });
   const [arrastando, setArrastando] = useState(false);
-  const [ignorados, setIgnorados] = useState<string[]>([]);
+  const [ignorados, setIgnorados] = useState<Ignorado[]>([]);
+  const [modo, setModo] = useState<Modo>('proprietarios');
   const pdfs = useRef<any[]>([]); // documentos pdf.js abertos (para desenhar as páginas)
   const entrada = useRef<HTMLInputElement>(null);
 
@@ -128,7 +154,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
     if (!files.length) return;
     setEtapa('lendo');
     setProgresso({ feito: 0, total: 0, texto: 'Abrindo os arquivos' });
-    const ignorados: string[] = [];
+    const ignorados: Ignorado[] = [];
     try {
       // 1) junta tudo o que veio: PDFs soltos e o conteúdo dos ZIPs (entrando em todas as pastas)
       const entradas: Entrada[] = [];
@@ -143,13 +169,13 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             if (ehPdf(nome) || ehImagem(nome)) {
               entradas.push({ nome, pasta, bytes: await zip.files[n].async('arraybuffer'), tipo: ehPdf(nome) ? 'pdf' : 'imagem' });
               setProgresso({ feito: entradas.length, total: nomes.length, texto: `Abrindo ${f.name}` });
-            } else ignorados.push(`${n} (só PDF e fotos são lidos)`);
+            } else ignorados.push({ caminho: n, tipo: ehWord(nome) ? 'word' : 'outro' });
           }
         } else if (ehPdf(f.name) || f.type === 'application/pdf') {
           entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'pdf' });
         } else if (ehImagem(f.name)) {
           entradas.push({ nome: f.name, pasta: '', bytes: await f.arrayBuffer(), tipo: 'imagem' });
-        } else ignorados.push(`${f.name} (só PDF, fotos e ZIP)`);
+        } else ignorados.push({ caminho: f.name, tipo: ehWord(f.name) ? 'word' : 'outro' });
       }
       entradas.sort((x, y) => ordem(x.pasta, y.pasta) || ordem(x.nome, y.nome));
 
@@ -172,7 +198,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
               const pg = pdf.addPage([img.width * esc, img.height * esc]);
               pg.drawImage(img, { x: 0, y: 0, width: img.width * esc, height: img.height * esc });
               bytesJuntos.push(new Uint8Array(ft.bytes));
-            } catch { ignorados.push(`${pasta ? pasta + '/' : ''}${ft.nome} (foto que não deu para abrir)`); }
+            } catch { ignorados.push({ caminho: `${pasta ? pasta + '/' : ''}${ft.nome}`, tipo: 'foto' }); }
           }
           if (!pdf.getPageCount()) continue;
           const tudo = new Uint8Array(bytesJuntos.reduce((t, b) => t + b.length, 0));
@@ -199,7 +225,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           abertos.push(doc);
           arqs.push({ ...d, paginas: doc.numPages });
         } catch (e: any) {
-          ignorados.push(`${d.pasta ? d.pasta + '/' : ''}${d.nome} (${/password/i.test(String(e?.message)) ? 'tem senha' : 'PDF com defeito'})`);
+          ignorados.push({ caminho: `${d.pasta ? d.pasta + '/' : ''}${d.nome}`, tipo: /password/i.test(String(e?.message)) ? 'senha' : 'defeito' });
         }
       }
       const total = arqs.reduce((t, a) => t + a.paginas, 0);
@@ -216,19 +242,51 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
           if (feito % 3 === 0 || feito === total) setProgresso({ feito, total, texto: `Lendo ${arqs[a].pasta ? arqs[a].pasta + '/' : ''}${arqs[a].nome}` });
         }
       }
+      // um Word que já tem o PDF dele na mesma pasta não faz falta; só avisamos dos que existem só em Word
+      const pdfsPorPasta = new Set(entradas.filter((e) => e.tipo === 'pdf').map((e) => `${e.pasta}|${nomeBase(e.nome)}`));
+      for (const ig of ignorados) {
+        if (ig.tipo !== 'word') continue;
+        const pasta = ig.caminho.includes('/') ? ig.caminho.slice(0, ig.caminho.lastIndexOf('/')) : '';
+        ig.temPdf = pdfsPorPasta.has(`${pasta}|${nomeBase(ig.caminho.slice(ig.caminho.lastIndexOf('/') + 1))}`);
+      }
       setIgnorados(ignorados);
       pdfs.current = abertos;
       setArquivos(arqs);
 
-      const grupos = agrupar(paginas);
+      // só proprietários: cada arquivo é um contrato do proprietário (sem tentar separar nem classificar)
+      const grupos = modo === 'proprietarios'
+        ? arqs.map((_, a) => paraProprietario(montarGrupo(paginas.filter((p) => p.arquivo === a)), arqs[a]))
+        : agrupar(paginas);
       // já importados antes (mesmo arquivo e mesmas páginas): ficam desmarcados
       const marcas = grupos.map((g) => marca(arqs[g.paginas[0].arquivo], g));
       const jaTem = new Set<string>();
       const { data: existentes } = await supabase.from('contracts').select('observacoes').ilike('observacoes', '%[lote:%').limit(20000);
       (existentes || []).forEach((c: any) => marcas.forEach((m) => { if (c.observacoes?.includes(m)) jaTem.add(m); }));
 
-      const lista: Item[] = grupos.map((g, k) => ({ ...g, id: `g${k}-${Date.now()}`, ignorar: jaTem.has(marcas[k]), jaImportado: jaTem.has(marcas[k]) }));
-      setItens(ligarPelaPasta(lista, arqs));
+      // o mesmo contrato duas vezes (mesmo texto, ou mesmo nome-base na mesma pasta): o segundo vem desmarcado
+      const vistos = new Map<string, string>();
+      const lista: Item[] = grupos.map((g, k) => {
+        const arq = arqs[g.paginas[0].arquivo];
+        const chaves = [`n|${arq.pasta}|${nomeBase(arq.nome)}|${faixa(g)}`, ...(g.semTexto ? [] : [`t|${digital(g)}`])];
+        const dup = chaves.map((c) => vistos.get(c)).find(Boolean);
+        chaves.forEach((c) => { if (!vistos.has(c)) vistos.set(c, arq.nome); });
+        const ja = jaTem.has(marcas[k]);
+        return { ...g, id: `g${k}-${Date.now()}`, ignorar: ja || !!dup, jaImportado: ja, duplicadoDe: dup };
+      });
+      // entre as cópias, fica marcada a melhor: o PDF "de verdade" (assinado/escaneado) antes do Word exportado (".docx.pdf")
+      const nota = (it: Item) => {
+        const n = arqs[it.paginas[0].arquivo].nome.toLowerCase();
+        return (/\.docx?\.pdf$/.test(n) ? 0 : 2) + (/assinad/.test(n) ? 1 : 0);
+      };
+      for (const it of lista) {
+        if (!it.duplicadoDe || it.jaImportado) continue;
+        const original = lista.find((o) => !o.duplicadoDe && arqs[o.paginas[0].arquivo].nome === it.duplicadoDe && arqs[o.paginas[0].arquivo].pasta === arqs[it.paginas[0].arquivo].pasta);
+        if (original && !original.jaImportado && nota(it) > nota(original)) {
+          it.duplicadoDe = undefined; it.ignorar = false;
+          original.duplicadoDe = arqs[it.paginas[0].arquivo].nome; original.ignorar = true;
+        }
+      }
+      setItens(modo === 'proprietarios' ? lista : ligarPelaPasta(lista, arqs));
       const { data: cls } = await supabase.from('clients').select('id, nome, tipo').in('tipo', ['inquilino', 'proprietario']).limit(5000);
       setClientes((cls || []) as Cliente[]);
       setEtapa('revisar');
@@ -373,7 +431,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         ].filter(Boolean).join('\n');
         const { data: contrato, error: e2 } = await supabase.from('contracts').insert({
           codigo, categoria: cat, pasta: cat,
-          tipo: cat === 'inquilino' ? 'locacao' : /intermedia/i.test(it.motivo) ? 'intermediacao' : 'administracao',
+          tipo: cat === 'inquilino' || /loca[çc][ãa]o/i.test(it.motivo) ? 'locacao' : /intermedia/i.test(it.motivo) ? 'intermediacao' : 'administracao',
           status: 'ativo', status_contrato: 'em_contrato',
           cliente_id: cli.id,
           proprietario_vinculado_id: cat === 'inquilino' ? outro?.id ?? null : null,
@@ -407,11 +465,29 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><FileStack className="h-5 w-5" />Importar vários contratos</DialogTitle>
           <DialogDescription>
-            Envie PDFs ou um ZIP com pastas. O CRM separa cada contrato e diz se é de inquilino ou de proprietário. Você confere antes de salvar.
+            {modo === 'proprietarios' && etapa !== 'escolher'
+              ? 'Contratos de proprietário: confira o nome de cada um antes de salvar.'
+              : 'Envie PDFs ou um ZIP com pastas. Você confere tudo antes de salvar.'}
           </DialogDescription>
         </DialogHeader>
 
         {etapa === 'escolher' && (
+          <div className="space-y-3">
+          <div>
+            <p className="mb-1.5 text-sm font-medium">O que tem nesses arquivos?</p>
+            <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+              {([
+                ['proprietarios', 'Só contratos de proprietário', 'Cada arquivo é um contrato. Entra tudo como proprietário, com o nome pelo contrato ou pela pasta.'],
+                ['misturado', 'Inquilinos e proprietários misturados', 'O CRM separa os contratos dentro dos PDFs e diz de quem é cada um.'],
+              ] as const).map(([v, t, d]) => (
+                <button key={v} type="button" role="radio" aria-checked={modo === v} onClick={() => setModo(v)}
+                  className={cn('rounded-xl border p-3 text-left transition-colors', modo === v ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'hover:bg-muted/50')}>
+                  <p className="text-sm font-semibold">{t}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">{d}</p>
+                </button>
+              ))}
+            </div>
+          </div>
           <label
             className={cn('block cursor-pointer rounded-xl border-2 border-dashed p-10 text-center transition-colors hover:border-primary/50', arrastando && 'border-primary bg-primary/5')}
             onDragOver={(e) => { e.preventDefault(); setArrastando(true); }}
@@ -422,11 +498,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             <p className="font-medium">{arrastando ? 'Solte os arquivos aqui' : 'Clique ou arraste os PDFs ou o ZIP para cá'}</p>
             <p className="mt-1 text-sm text-muted-foreground">
               Pode mandar vários PDFs ou um ZIP com pastas dentro: o CRM entra em todas as pastas.
-              Numa pasta de proprietário, os contratos de inquilino dela ficam ligados a ele.
             </p>
             <input ref={entrada} type="file" accept="application/pdf,.pdf,.zip,application/zip,application/x-zip-compressed,image/jpeg,image/png" multiple className="hidden"
               onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; ler(f); }} />
           </label>
+          </div>
         )}
 
         {(etapa === 'lendo' || etapa === 'salvando') && (
@@ -445,18 +521,43 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
               <b>{itens.length} contrato{itens.length === 1 ? '' : 's'} encontrado{itens.length === 1 ? '' : 's'}</b>
               <span className="text-muted-foreground">em {arquivos.length} arquivo{arquivos.length === 1 ? '' : 's'}:</span>
-              <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>
+              {modo === 'misturado' && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>}
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
+              {itens.some((i) => i.duplicadoDe) && <span className="rounded-full bg-muted px-2 py-0.5">{itens.filter((i) => i.duplicadoDe).length} repetidos (desmarcados)</span>}
               {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} para completar</span>}
             </div>
-            {ignorados.length > 0 && (
-              <details className="rounded-lg border p-2 text-xs">
-                <summary className="cursor-pointer text-muted-foreground">{ignorados.length} arquivo{ignorados.length === 1 ? '' : 's'} não lido{ignorados.length === 1 ? '' : 's'} (ver quais)</summary>
-                <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{ignorados.map((x) => <li key={x}>{x}</li>)}</ul>
-              </details>
-            )}
+            {ignorados.length > 0 && (() => {
+              const soWord = ignorados.filter((x) => x.tipo === 'word' && !x.temPdf);
+              const wordComPdf = ignorados.filter((x) => x.tipo === 'word' && x.temPdf);
+              const outros = ignorados.filter((x) => x.tipo !== 'word');
+              const motivoOutro = { senha: 'PDF com senha', defeito: 'PDF com defeito', foto: 'foto que não abriu', outro: 'tipo de arquivo que o CRM não lê', word: '' };
+              return (
+                <div className="space-y-1.5 rounded-lg border p-3 text-xs">
+                  <p className="font-medium">Arquivos que ficaram de fora ({ignorados.length})</p>
+                  {wordComPdf.length > 0 && (
+                    <p className="text-muted-foreground">✓ {wordComPdf.length} arquivo{wordComPdf.length === 1 ? '' : 's'} do Word que já {wordComPdf.length === 1 ? 'tem' : 'têm'} o PDF na mesma pasta: não fazem falta.</p>
+                  )}
+                  {soWord.length > 0 && (
+                    <details open={soWord.length <= 5}>
+                      <summary className="cursor-pointer text-amber-800 dark:text-amber-300">
+                        {soWord.length} contrato{soWord.length === 1 ? '' : 's'} só em Word (sem PDF): abra no Word, salve como PDF e importe de novo.
+                      </summary>
+                      <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{soWord.map((x) => <li key={x.caminho}>{x.caminho}</li>)}</ul>
+                    </details>
+                  )}
+                  {outros.length > 0 && (
+                    <details>
+                      <summary className="cursor-pointer text-muted-foreground">{outros.length} outro{outros.length === 1 ? '' : 's'} (ver quais)</summary>
+                      <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{outros.map((x) => <li key={x.caminho}>{x.caminho} — {motivoOutro[x.tipo]}</li>)}</ul>
+                    </details>
+                  )}
+                </div>
+              );
+            })()}
             <p className="text-xs text-muted-foreground">
-              Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".
+              {modo === 'proprietarios'
+                ? 'Confira o nome do proprietário de cada contrato. Os marcados em vermelho estão sem nome.'
+                : 'Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".'}
             </p>
 
             <ul className="space-y-2">
@@ -471,6 +572,12 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                   {pasta && pasta !== pastaAnterior && (
                     <p className="flex items-center gap-1.5 pt-2 text-sm font-semibold"><FolderOpen className="h-4 w-4 text-amber-600" />{pasta}</p>
                   )}
+                  {it.duplicadoDe && it.ignorar ? (
+                    <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
+                      <input type="checkbox" checked={false} onChange={() => mudar(it.id, { ignorar: false })} className="h-4 w-4" />
+                      <span className="truncate">Repetido, não vai ser importado: <b>{arq?.nome}</b> (mesmo contrato de "{it.duplicadoDe}")</span>
+                    </label>
+                  ) : (
                   <div className={cn('rounded-xl border p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
                     <div className="flex gap-3">
                       <div className="hidden w-[84px] shrink-0 sm:block">
@@ -486,10 +593,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                           </label>
                           <span className="truncate text-xs text-muted-foreground">{arq?.nome} · {faixa(it)}</span>
                           {it.jaImportado && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">já importado antes</span>}
+                          {it.duplicadoDe && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">repetido: mesmo contrato de "{it.duplicadoDe}"</span>}
                           {it.semTexto && <span className="flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-800 dark:text-amber-300"><AlertTriangle className="h-3 w-3" />escaneado, preencha à mão</span>}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
+                        {modo === 'misturado' && <div className="flex flex-wrap items-center gap-2">
                           <div role="radiogroup" aria-label="Tipo do contrato" className="inline-grid grid-cols-2 gap-1 rounded-lg border bg-muted/40 p-1">
                             {(['inquilino', 'proprietario'] as Categoria[]).map((c) => (
                               <button key={c} type="button" role="radio" aria-checked={it.categoria === c}
@@ -500,7 +608,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                             ))}
                           </div>
                           <span className="text-[11px] text-muted-foreground">{it.motivo}</span>
-                        </div>
+                        </div>}
 
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <div className="space-y-1">
@@ -575,6 +683,7 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                       </div>
                     </div>
                   </div>
+                  )}
                   </li>
                 );
               })}

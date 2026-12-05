@@ -152,7 +152,7 @@ export const extrairDados = (texto: string, categoria: Categoria | null): DadosC
 
   // endereço do imóvel: "situado à Rua X, nº 87, Bairro" / "imóvel localizado na Avenida ..."
   const corrido = t.replace(/\s+/g, ' ');
-  const end = corrido.match(/(?:situad[oa]|localizad[oa]|sito|sita|imóvel\s+(?:da|na|à|a))\s*(?:na|no|à|a|em)?\s*((?:Rua|R\.|Avenida|Av\.?|Estrada|Travessa|Alameda|Praça|Viela|Largo)\s+[^\n;]{3,120}?)(?=\s*(?:,?\s*CEP|;|\.\s|$|,?\s*(?:S[ãa]o Paulo|SP)\b|\s+CL[ÁA]USULA))/i)
+  const end = corrido.match(/(?:situad[oa]|localizad[oa]|sito|sita|imóvel\s+(?:da|na|à|a))\s*(?:na|no|à|a|em)?\s*((?:Rua|R\.|Avenida|Av\.?|Estrada|Travessa|Alameda|Praça|Viela|Largo)\s+[^\n;]{3,120}?)(?=\s*(?:,?\s*[-–]?\s*CEP|;|(?<!\b(?:Jd|Jard|Vl|Pq|Av|R|Res|Cj|Lt|Qd|N|Nº|Sta|Sto|Dr|Prof|Est|Tv|Al))\.\s|$|,?\s*(?:S[ãa]o Paulo|SP)\b|\s+CL[ÁA]USULA))/i)
     || corrido.match(/((?:Rua|Avenida|Av\.|Estrada|Travessa|Alameda)\s+[A-ZÀ-Úa-zà-ú' ]{3,60},?\s*(?:n[ºo°.]*\s*)?\d{1,5}[^\n;]{0,60})/);
   const endereco = end ? end[1].replace(/\s+/g, ' ').replace(/[,.\s]+$/, '').trim() : '';
 
