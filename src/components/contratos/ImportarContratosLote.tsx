@@ -13,7 +13,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { uploadPrivateFile } from '@/lib/storage';
 import { cn, friendlyError } from '@/lib/utils';
 import { textoDoWord, MIME_DOCX } from '@/lib/lerWord';
-import { agrupar, chaveNome, classificar, extrairDados, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
+import { agrupar, chaveNome, classificar, pareceContrato, DOCUMENTO_NAO_CONTRATO, palavras, parecido, semAcento, extrairDados, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
 
 /**
  * "Importar vários contratos": a pessoa joga um ou mais PDFs com vários contratos dentro.
@@ -41,6 +41,8 @@ interface Item extends Grupo {
   donoPasta?: string;
   /** o mesmo contrato apareceu antes (ex.: "X.docx.pdf" e "X.pdf"): vem desmarcado */
   duplicadoDe?: string;
+  /** por que ficou de fora (não é contrato, fotos, contrato de inquilino...): vem desmarcado */
+  fora?: string;
 }
 interface Cliente { id: string; nome: string; tipo: string }
 
@@ -294,27 +296,55 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
       const { data: existentes } = await supabase.from('contracts').select('observacoes').ilike('observacoes', '%[lote:%').limit(20000);
       (existentes || []).forEach((c: any) => marcas.forEach((m) => { if (c.observacoes?.includes(m)) jaTem.add(m); }));
 
-      // o mesmo contrato duas vezes (mesmo texto, ou mesmo nome-base na mesma pasta): o segundo vem desmarcado
-      const vistos = new Map<string, string>();
+      // 1) o que não é contrato fica de fora (desmarcado, numa lista à parte)
+      const textoDe = (g: Grupo) => g.paginas.map((p) => p.texto).join('\n');
+      const foraDe = (g: Grupo, arq: Arquivo): string | undefined => {
+        const doc = arq.nome.match(DOCUMENTO_NAO_CONTRATO);
+        if (doc) return `não é contrato (${doc[0].toLowerCase()})`;
+        if (modo === 'proprietarios' && /(^|\/)[^/]*inquilin/i.test(semAcento(arq.pasta))) return 'contrato de inquilino (pasta "Inquilinos"): fica para a importação de inquilinos';
+        if (arq.fotos && !arq.textoDoWord) return 'fotos: não dá para confirmar que é contrato';
+        if (g.semTexto) return /contrat|assinad|loca[çc]|propriet|inquilin/i.test(arq.nome) ? undefined : 'escaneado sem texto e sem "contrato" no nome';
+        if (!pareceContrato(textoDe(g))) return 'não parece contrato (não tem cláusulas nem as partes)';
+        return undefined;
+      };
       const lista: Item[] = grupos.map((g, k) => {
         const arq = arqs[g.paginas[0].arquivo];
-        const chaves = [`n|${arq.pasta}|${nomeBase(arq.nome)}|${faixa(g)}`, ...(g.semTexto ? [] : [`t|${digital(g)}`])];
-        const dup = chaves.map((c) => vistos.get(c)).find(Boolean);
-        chaves.forEach((c) => { if (!vistos.has(c)) vistos.set(c, arq.nome); });
         const ja = jaTem.has(marcas[k]);
-        return { ...g, id: `g${k}-${Date.now()}`, ignorar: ja || !!dup, jaImportado: ja, duplicadoDe: dup };
+        const fora = foraDe(g, arq);
+        return { ...g, id: `g${k}-${Date.now()}`, ignorar: ja || !!fora, jaImportado: ja, fora };
       });
-      // entre as cópias, fica marcada a melhor: o PDF "de verdade" (assinado/escaneado) antes do Word exportado (".docx.pdf")
+
+      // 2) versões do mesmo contrato (Word, PDF exportado, PDF assinado...): fica uma, a melhor
+      //    mesmo dono, mesmo imóvel (ou sem endereço) e texto quase igual (ou mesmo nome de arquivo)
       const nota = (it: Item) => {
-        const n = arqs[it.paginas[0].arquivo].nome.toLowerCase();
-        return (/\.docx?\.pdf$/.test(n) ? 0 : 2) + (/assinad/.test(n) ? 1 : 0);
+        const a = arqs[it.paginas[0].arquivo]; const n = a.nome.toLowerCase();
+        return (a.word ? 0 : /\.docx?[._ ]?pdf$|\.docx_/.test(n) ? 1 : 3) + (/assinad/.test(n) ? 2 : 0) + (/todas as partes|\bok\b/.test(n) ? 1 : 0)
+          + (it.dados.valor ? 0.5 : 0) + (it.dados.endereco ? 0.5 : 0);
       };
-      for (const it of lista) {
-        if (!it.duplicadoDe || it.jaImportado) continue;
-        const original = lista.find((o) => !o.duplicadoDe && arqs[o.paginas[0].arquivo].nome === it.duplicadoDe && arqs[o.paginas[0].arquivo].pasta === arqs[it.paginas[0].arquivo].pasta);
-        if (original && !original.jaImportado && nota(it) > nota(original)) {
-          it.duplicadoDe = undefined; it.ignorar = false;
-          original.duplicadoDe = arqs[it.paginas[0].arquivo].nome; original.ignorar = true;
+      const ruaDe = (e: string) => semAcento(e).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 24);
+      const vivos = lista.filter((it) => !it.fora && !it.jaImportado);
+      const pal = new Map(vivos.map((it) => [it.id, palavras(textoDe(it))]));
+      const usado = new Set<string>();
+      for (const it of vivos) {
+        if (usado.has(it.id)) continue;
+        const arqA = arqs[it.paginas[0].arquivo];
+        const grupo = [it];
+        for (const ot of vivos) {
+          if (ot === it || usado.has(ot.id) || grupo.includes(ot)) continue;
+          const arqB = arqs[ot.paginas[0].arquivo];
+          const donoA = chaveNome(it.dados.nome), donoB = chaveNome(ot.dados.nome);
+          const mesmoDono = donoA ? donoA === donoB : arqA.pasta === arqB.pasta;
+          const ra = ruaDe(it.dados.endereco), rb = ruaDe(ot.dados.endereco);
+          const mesmoImovel = !ra || !rb || ra === rb;
+          const mesmoNome = arqA.pasta === arqB.pasta && nomeBase(arqA.nome) === nomeBase(arqB.nome);
+          if (mesmoDono && mesmoImovel && (mesmoNome || parecido(pal.get(it.id)!, pal.get(ot.id)!) >= 0.6)) grupo.push(ot);
+        }
+        if (grupo.length < 2) continue;
+        const melhor = [...grupo].sort((x, y) => nota(y) - nota(x))[0];
+        const nomeMelhor = arqs[melhor.paginas[0].arquivo].nome;
+        for (const g of grupo) {
+          usado.add(g.id);
+          if (g !== melhor) { g.duplicadoDe = nomeMelhor; g.ignorar = true; }
         }
       }
       setItens(modo === 'proprietarios' ? lista : ligarPelaPasta(lista, arqs));
@@ -406,6 +436,9 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
   };
 
   const validos = itens.filter((i) => !i.ignorar);
+  // fora da lista principal: o que não é contrato e as versões repetidas (ficam na seção "Não vão ser importados")
+  const escondido = (i: Item) => i.ignorar && !!(i.fora || i.duplicadoDe);
+  const deFora = itens.filter(escondido);
   // só o tipo (inquilino/proprietário) é obrigatório; sem nome o contrato é salvo assim mesmo, para completar depois
   const pendentes = validos.filter((i) => !i.categoria);
   const semNome = validos.filter((i) => i.categoria && !i.dados.nome.trim());
@@ -560,11 +593,11 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
         {etapa === 'revisar' && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
-              <b>{itens.length} contrato{itens.length === 1 ? '' : 's'} encontrado{itens.length === 1 ? '' : 's'}</b>
-              <span className="text-muted-foreground">em {arquivos.length} arquivo{arquivos.length === 1 ? '' : 's'}:</span>
+              <b>{validos.length} contrato{validos.length === 1 ? '' : 's'} para importar</b>
+              <span className="text-muted-foreground">de {arquivos.length} arquivo{arquivos.length === 1 ? '' : 's'} lido{arquivos.length === 1 ? '' : 's'}:</span>
               {modo === 'misturado' && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>}
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
-              {itens.some((i) => i.duplicadoDe) && <span className="rounded-full bg-muted px-2 py-0.5">{itens.filter((i) => i.duplicadoDe).length} repetidos (desmarcados)</span>}
+              {deFora.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{deFora.length} ficaram de fora (não são contratos ou são repetidos)</span>}
               {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} sem tipo</span>}
               {semNome.length > 0 && <span className="rounded-full bg-muted px-2 py-0.5">{semNome.length} sem nome (salvos assim mesmo)</span>}
             </div>
@@ -602,13 +635,56 @@ export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { ope
                 : 'Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".'}
             </p>
 
+            {deFora.length > 0 && (() => {
+              const grupos = new Map<string, Item[]>();
+              for (const it of deFora) {
+                const k = it.duplicadoDe ? 'Versões repetidas do mesmo contrato (ficou a assinada)'
+                  : /inquilino/.test(it.fora!) ? 'Contratos de inquilino'
+                  : /fotos/.test(it.fora!) ? 'Fotos (documentos)'
+                  : 'Não são contratos (comprovantes, contas, documentos)';
+                grupos.set(k, [...(grupos.get(k) || []), it]);
+              }
+              return (
+                <details className="rounded-lg border p-3 text-xs">
+                  <summary className="cursor-pointer font-medium">
+                    Não vão ser importados ({deFora.length}): {[...grupos].map(([k, v]) => `${v.length} ${k.split(' (')[0].toLowerCase()}`).join(' · ')}
+                  </summary>
+                  <p className="mt-2 text-muted-foreground">Se algum for contrato de verdade, marque para incluir.</p>
+                  {[...grupos].map(([k, v]) => (
+                    <div key={k} className="mt-2">
+                      <p className="font-semibold">{k} ({v.length})</p>
+                      <ul className="mt-1 space-y-0.5">
+                        {v.map((it) => {
+                          const a = arquivos[it.paginas[0].arquivo];
+                          return (
+                            <li key={it.id}>
+                              <label className="flex cursor-pointer items-start gap-2">
+                                <input type="checkbox" className="mt-0.5 h-3.5 w-3.5" checked={false}
+                                  onChange={() => mudar(it.id, { ignorar: false, fora: undefined, duplicadoDe: undefined })} />
+                                <span className="min-w-0">
+                                  <span className="break-all">{a?.pasta ? `${a.pasta}/` : ''}<b>{a?.nome}</b></span>
+                                  <span className="text-muted-foreground"> — {it.duplicadoDe ? `mesmo contrato de "${it.duplicadoDe}"` : it.fora}</span>
+                                </span>
+                              </label>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ))}
+                </details>
+              );
+            })()}
+
             <ul className="space-y-2">
               {itens.map((it, idx) => {
                 const cliente = acharCliente(it.dados.nome, it.categoria);
                 const arq = arquivos[it.paginas[0].arquivo];
                 const falta = !it.ignorar && !it.categoria;
+                if (escondido(it)) return null;
                 const pasta = arq?.pasta || '';
-                const pastaAnterior = idx > 0 ? arquivos[itens[idx - 1].paginas[0].arquivo]?.pasta || '' : null;
+                const anteriorVisivel = itens.slice(0, idx).reverse().find((x) => !escondido(x));
+                const pastaAnterior = anteriorVisivel ? arquivos[anteriorVisivel.paginas[0].arquivo]?.pasta || '' : null;
                 return (
                   <li key={it.id} className="list-none space-y-2">
                   {pasta && pasta !== pastaAnterior && (

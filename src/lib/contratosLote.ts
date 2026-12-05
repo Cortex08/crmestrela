@@ -211,3 +211,28 @@ export const montarGrupo = (paginas: Pagina[]): Grupo => {
 
 /** chave para comparar nomes ("MARIA  DA SILVA" == "Maria da Silva") */
 export const chaveNome = (s: string) => semAcento(s).toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+
+// ---------------------------------------------------------------- é contrato?
+/**
+ * O texto tem cara de contrato? (cláusulas, ou as partes de um contrato de locação/administração).
+ * Comprovante de endereço, conta de água/luz, RG e recibo não passam.
+ */
+export const pareceContrato = (texto: string) => {
+  const t = norm(texto);
+  if (t.replace(/\s/g, '').length < 300) return false;
+  if (/CLAUSULA/.test(t)) return true;
+  const partes = /(LOCADOR|PROPRIETARI|CONTRATANTE|OUTORGANTE)/.test(t) && /(LOCATARI|CONTRATAD|ADMINISTRADORA|OUTORGAD|INQUILIN)/.test(t);
+  return partes && /(CONTRATO|INSTRUMENTO PARTICULAR|TERMO DE)/.test(t);
+};
+
+/** nome de arquivo que é claramente outro documento (não contrato) */
+export const DOCUMENTO_NAO_CONTRATO = /(comprovante|\bconta\b|sabesp|\benel\b|\bluz\b|\bagua\b|água|identidade|\brg\b|\bcpf\b|\bcnh\b|certid|boleto|recibo|extrato|holerite|iptu|matr[ií]cula|escritura|procura[çc][ãa]o|\bdoc-\d{6,}|whatsapp image|img[-_]\d|screenshot|captura de tela|vistoria|laudo)/i;
+
+/** palavras do texto, para comparar se dois arquivos são o mesmo contrato */
+export const palavras = (texto: string) => new Set(norm(texto).split(/[^A-Z0-9]+/).filter((w) => w.length >= 4));
+export const parecido = (a: Set<string>, b: Set<string>) => {
+  if (!a.size || !b.size) return 0;
+  let comum = 0;
+  for (const w of a) if (b.has(w)) comum++;
+  return comum / (a.size + b.size - comum);
+};
