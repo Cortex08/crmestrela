@@ -9,9 +9,10 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { supabase } from '@/integrations/supabase/client';
-import { FileText, Plus, Search, Calendar, MapPin, Users, Briefcase, Handshake, Archive, Eye, AlertTriangle, Clock, FolderOpen, Pencil, Trash2 } from 'lucide-react';
+import { FileText, Plus, Search, Calendar, MapPin, Users, Briefcase, Handshake, Archive, Eye, AlertTriangle, Clock, FolderOpen, Pencil, Trash2, FileStack } from 'lucide-react';
 import { toast } from 'sonner';
 import { ContratoForm, ContratoCategoria, STATUS_CONTRATO_OPTIONS } from '@/components/forms/ContratoForm';
+import { ImportarContratosLote } from '@/components/contratos/ImportarContratosLote';
 import { ContractDocumentUpload } from '@/components/forms/ContractDocumentUpload';
 import { usePermissions } from '@/contexts/PermissionsContext';
 import { differenceInMonths, parseISO, isAfter, isBefore, addMonths } from 'date-fns';
@@ -49,6 +50,7 @@ const Contratos = () => {
   const { canCreate, canUpdate, canDelete } = usePermissions();
   const queryClient = useQueryClient();
   const [searchTerm, setSearchTerm] = useState('');
+  const [loteOpen, setLoteOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('todos');
   const [statusFilter, setStatusFilter] = useState('todos');
   const [newOpen, setNewOpen] = useState(false);
@@ -189,7 +191,8 @@ const Contratos = () => {
 
         <div className="space-y-4">
           {canCreate('contratos') && (
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" onClick={() => setLoteOpen(true)}><FileStack className="mr-2 h-4 w-4" />Importar vários (PDF)</Button>
               <Button onClick={openNew}><Plus className="mr-2 h-4 w-4" />Novo Contrato</Button>
             </div>
           )}
@@ -372,6 +375,7 @@ const Contratos = () => {
           confirmText="Excluir"
         />
       </div>
+      <ImportarContratosLote open={loteOpen} onOpenChange={setLoteOpen} onConcluido={refresh} />
     </DashboardLayout>
   );
 };

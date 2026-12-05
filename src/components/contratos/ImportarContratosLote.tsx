@@ -1,0 +1,491 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { addMonths, format, parseISO } from 'date-fns';
+import { toast } from 'sonner';
+import {
+  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FileStack, FileText, Loader2, Merge, Scissors, Trash2, Upload, UserCheck, UserPlus,
+} from 'lucide-react';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { supabase } from '@/integrations/supabase/client';
+import { useAuth } from '@/contexts/AuthContext';
+import { uploadPrivateFile } from '@/lib/storage';
+import { cn, friendlyError } from '@/lib/utils';
+import { agrupar, chaveNome, montarGrupo, type Categoria, type Grupo, type Pagina } from '@/lib/contratosLote';
+
+/**
+ * "Importar vários contratos": a pessoa joga um ou mais PDFs com vários contratos dentro.
+ * O CRM lê o texto de cada página, separa os contratos, diz se é de INQUILINO ou de PROPRIETÁRIO
+ * e puxa nome, endereço, valor, início e prazo. Tudo aparece para conferir antes de salvar.
+ * Ao salvar, cada contrato vira um PDF separado, ligado ao cliente (achado pelo nome ou cadastrado
+ * na hora, só com o nome), na aba certa de Contratos.
+ */
+
+type Etapa = 'escolher' | 'lendo' | 'revisar' | 'salvando' | 'pronto';
+
+interface Arquivo { nome: string; bytes: ArrayBuffer; hash: string; paginas: number }
+interface Item extends Grupo {
+  id: string;
+  ignorar: boolean;
+  jaImportado: boolean;
+  thumb?: string;
+}
+interface Cliente { id: string; nome: string; tipo: string }
+
+const rotulo: Record<Categoria, string> = { inquilino: 'Inquilino', proprietario: 'Proprietário' };
+const brl = (n: number | null) => (n == null ? '' : n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+const numBR = (s: string) => {
+  const n = Number(s.replace(/[^\d,.-]/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.'));
+  return Number.isFinite(n) && s.trim() ? n : null;
+};
+const faixa = (g: Grupo) => {
+  const a = g.paginas[0].pagina + 1, b = g.paginas[g.paginas.length - 1].pagina + 1;
+  return a === b ? `pág. ${a}` : `págs. ${a}–${b}`;
+};
+const marca = (arq: Arquivo, g: Grupo) => `[lote:${arq.hash}:p${g.paginas[0].pagina + 1}-${g.paginas[g.paginas.length - 1].pagina + 1}]`;
+
+// pdf.js só é carregado quando a pessoa abre esta janela (não pesa no resto do CRM)
+const carregarPdfjs = async () => {
+  const pdfjs = await import('pdfjs-dist');
+  const worker = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default;
+  pdfjs.GlobalWorkerOptions.workerSrc = worker;
+  return pdfjs;
+};
+
+const sha = async (buf: ArrayBuffer) => {
+  const h = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(h)).slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');
+};
+
+export const ImportarContratosLote = ({ open, onOpenChange, onConcluido }: { open: boolean; onOpenChange: (o: boolean) => void; onConcluido?: () => void }) => {
+  const { user } = useAuth();
+  const [etapa, setEtapa] = useState<Etapa>('escolher');
+  const [arquivos, setArquivos] = useState<Arquivo[]>([]);
+  const [itens, setItens] = useState<Item[]>([]);
+  const [progresso, setProgresso] = useState({ feito: 0, total: 0, texto: '' });
+  const [clientes, setClientes] = useState<Cliente[]>([]);
+  const [aberto, setAberto] = useState<string | null>(null);
+  const [miniPaginas, setMiniPaginas] = useState<Record<string, string>>({});
+  const [resultado, setResultado] = useState<{ ok: number; erros: string[]; clientesNovos: number }>({ ok: 0, erros: [], clientesNovos: 0 });
+  const [arrastando, setArrastando] = useState(false);
+  const pdfs = useRef<any[]>([]); // documentos pdf.js abertos (para desenhar as páginas)
+  const entrada = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open) return;
+    // fechou: limpa tudo (o que já foi salvo continua salvo)
+    setEtapa('escolher'); setArquivos([]); setItens([]); setAberto(null); setMiniPaginas({});
+    pdfs.current.forEach((d) => d?.destroy?.()); pdfs.current = [];
+  }, [open]);
+
+  // ---------------------------------------------------------------- 1. ler os PDFs
+  const ler = async (files: File[]) => {
+    const lista = files.filter((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
+    if (!lista.length) return toast.error('Escolha arquivos PDF');
+    setEtapa('lendo');
+    try {
+      const pdfjs = await carregarPdfjs();
+      const arqs: Arquivo[] = [];
+      const paginas: Pagina[] = [];
+      let total = 0;
+      const abertos: any[] = [];
+      for (const f of lista) {
+        const bytes = await f.arrayBuffer();
+        const doc = await pdfjs.getDocument({ data: bytes.slice(0), isEvalSupported: false }).promise;
+        abertos.push(doc);
+        arqs.push({ nome: f.name, bytes, hash: await sha(bytes), paginas: doc.numPages });
+        total += doc.numPages;
+      }
+      let feito = 0;
+      for (let a = 0; a < abertos.length; a++) {
+        for (let i = 1; i <= abertos[a].numPages; i++) {
+          const pg = await abertos[a].getPage(i);
+          const c = await pg.getTextContent();
+          let texto = '';
+          for (const it of c.items as any[]) texto += (it.str ?? '') + (it.hasEOL ? '\n' : ' ');
+          paginas.push({ arquivo: a, pagina: i - 1, texto });
+          feito++;
+          if (feito % 3 === 0 || feito === total) setProgresso({ feito, total, texto: `Lendo ${arqs[a].nome}` });
+        }
+      }
+      pdfs.current = abertos;
+      setArquivos(arqs);
+
+      const grupos = agrupar(paginas);
+      // já importados antes (mesmo arquivo e mesmas páginas): ficam desmarcados
+      const marcas = grupos.map((g) => marca(arqs[g.paginas[0].arquivo], g));
+      const jaTem = new Set<string>();
+      for (const h of new Set(arqs.map((x) => x.hash))) {
+        const { data: existentes } = await supabase.from('contracts').select('observacoes').ilike('observacoes', `%[lote:${h}:%`);
+        (existentes || []).forEach((c: any) => marcas.forEach((m) => { if (c.observacoes?.includes(m)) jaTem.add(m); }));
+      }
+
+      setItens(grupos.map((g, k) => ({ ...g, id: `g${k}-${Date.now()}`, ignorar: jaTem.has(marcas[k]), jaImportado: jaTem.has(marcas[k]) })));
+      const { data: cls } = await supabase.from('clients').select('id, nome, tipo').in('tipo', ['inquilino', 'proprietario']).limit(5000);
+      setClientes((cls || []) as Cliente[]);
+      setEtapa('revisar');
+    } catch (e: any) {
+      console.error(e);
+      toast.error(/password/i.test(String(e?.message)) ? 'Esse PDF tem senha. Tire a senha e tente de novo.' : 'Não foi possível ler esse PDF');
+      setEtapa('escolher');
+    }
+  };
+
+  // miniatura da 1ª página de cada contrato (desenhada aos poucos, depois que a lista aparece)
+  const desenhar = async (arquivo: number, pagina: number, largura: number) => {
+    const doc = pdfs.current[arquivo];
+    if (!doc) return '';
+    const pg = await doc.getPage(pagina + 1);
+    const vp1 = pg.getViewport({ scale: 1 });
+    const vp = pg.getViewport({ scale: largura / vp1.width });
+    const c = document.createElement('canvas');
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    await pg.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise;
+    return c.toDataURL('image/jpeg', 0.7);
+  };
+  useEffect(() => {
+    if (etapa !== 'revisar') return;
+    let vivo = true;
+    (async () => {
+      for (const it of itens) {
+        if (!vivo) return;
+        if (it.thumb) continue;
+        const p = it.paginas[0];
+        const t = await desenhar(p.arquivo, p.pagina, 140).catch(() => '');
+        if (vivo && t) setItens((lst) => lst.map((x) => (x.id === it.id ? { ...x, thumb: t } : x)));
+      }
+    })();
+    return () => { vivo = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [etapa, itens.map((i) => i.id).join()]);
+
+  // páginas de um contrato aberto ("Ver páginas")
+  useEffect(() => {
+    const it = itens.find((x) => x.id === aberto);
+    if (!it) return;
+    let vivo = true;
+    (async () => {
+      for (const p of it.paginas) {
+        const k = `${p.arquivo}:${p.pagina}`;
+        if (miniPaginas[k] || !vivo) continue;
+        const t = await desenhar(p.arquivo, p.pagina, 110).catch(() => '');
+        if (vivo && t) setMiniPaginas((m) => ({ ...m, [k]: t }));
+      }
+    })();
+    return () => { vivo = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aberto]);
+
+  // ---------------------------------------------------------------- 2. ajustes na revisão
+  const mudar = (id: string, patch: Partial<Item>) => setItens((l) => l.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  const mudarDados = (id: string, patch: Partial<Grupo['dados']>) => setItens((l) => l.map((x) => (x.id === id ? { ...x, dados: { ...x.dados, ...patch } } : x)));
+  const refazer = (paginas: Pagina[], base: Partial<Item> = {}): Item => ({ ...montarGrupo(paginas), id: `g${Math.random().toString(36).slice(2)}`, ignorar: false, jaImportado: false, ...base });
+
+  /** junta este contrato ao de cima (as páginas eram do mesmo contrato) */
+  const juntarComAnterior = (idx: number) => setItens((l) => {
+    const a = l[idx - 1], b = l[idx];
+    if (!a || !b || a.paginas[0].arquivo !== b.paginas[0].arquivo) return l;
+    const novo = refazer([...a.paginas, ...b.paginas], { categoria: a.categoria ?? undefined });
+    return [...l.slice(0, idx - 1), { ...novo, categoria: a.categoria ?? novo.categoria }, ...l.slice(idx + 1)];
+  });
+  /** começa outro contrato a partir desta página */
+  const dividirEm = (idx: number, pos: number) => setItens((l) => {
+    const it = l[idx];
+    if (!it || pos <= 0 || pos >= it.paginas.length) return l;
+    const a = refazer(it.paginas.slice(0, pos)), b = refazer(it.paginas.slice(pos));
+    setAberto(null);
+    return [...l.slice(0, idx), a, b, ...l.slice(idx + 1)];
+  });
+
+  const acharCliente = (nome: string, tipo: Categoria | null) => {
+    const k = chaveNome(nome);
+    if (!k || !tipo) return null;
+    return clientes.find((c) => c.tipo === tipo && chaveNome(c.nome) === k) || null;
+  };
+
+  const validos = itens.filter((i) => !i.ignorar);
+  const pendentes = validos.filter((i) => !i.categoria || !i.dados.nome.trim());
+  const contagem = useMemo(() => ({
+    inq: validos.filter((i) => i.categoria === 'inquilino').length,
+    prop: validos.filter((i) => i.categoria === 'proprietario').length,
+  }), [validos]);
+
+  // ---------------------------------------------------------------- 3. salvar
+  const salvar = async () => {
+    if (pendentes.length) return toast.error('Escolha o tipo e o nome de todos os contratos marcados (ou desmarque os que não quer importar)');
+    setEtapa('salvando');
+    const { PDFDocument } = await import('pdf-lib');
+    const fontes = new Map<number, any>();
+    const cache = [...clientes];
+    let ok = 0, novos = 0;
+    const erros: string[] = [];
+    for (let k = 0; k < validos.length; k++) {
+      const it = validos[k];
+      const arq = arquivos[it.paginas[0].arquivo];
+      const cat = it.categoria as Categoria;
+      setProgresso({ feito: k, total: validos.length, texto: `Salvando ${it.dados.nome}` });
+      try {
+        // PDF só com as páginas deste contrato
+        if (!fontes.has(it.paginas[0].arquivo)) fontes.set(it.paginas[0].arquivo, await PDFDocument.load(arq.bytes, { ignoreEncryption: true }));
+        const origem = fontes.get(it.paginas[0].arquivo);
+        const novoPdf = await PDFDocument.create();
+        const copiadas = await novoPdf.copyPages(origem, it.paginas.map((p) => p.pagina));
+        copiadas.forEach((p: any) => novoPdf.addPage(p));
+        const bytes = await novoPdf.save();
+        const nomeArq = `contrato-${cat}-${chaveNome(it.dados.nome).toLowerCase().replace(/ /g, '-').slice(0, 40) || 'sem-nome'}.pdf`;
+        const caminho = await uploadPrivateFile(new File([bytes], nomeArq, { type: 'application/pdf' }), `contratos/${cat}`);
+
+        // cliente: acha pelo nome (mesmo tipo) ou cadastra só com o nome
+        const chave = chaveNome(it.dados.nome);
+        let cli = cache.find((c) => c.tipo === cat && chaveNome(c.nome) === chave);
+        if (!cli) {
+          const { data, error } = await supabase.from('clients').insert({
+            nome: it.dados.nome.trim(), tipo: cat, whatsapp: '', cpf_cnpj: it.dados.cpf || null,
+            endereco_imovel: cat === 'inquilino' ? it.dados.endereco || null : null,
+            observacoes: 'Cadastrado pela importação de contratos (PDF). Completar WhatsApp e demais dados.',
+          }).select('id, nome, tipo').single();
+          if (error) throw error;
+          cli = data as Cliente; cache.push(cli); novos++;
+        }
+        const outro = it.dados.outraParte ? cache.find((c) => c.tipo === (cat === 'inquilino' ? 'proprietario' : 'inquilino') && chaveNome(c.nome) === chaveNome(it.dados.outraParte)) : null;
+
+        const inicio = it.dados.dataInicio || null;
+        const fim = inicio && it.dados.prazoMeses ? format(addMonths(parseISO(inicio), it.dados.prazoMeses), 'yyyy-MM-dd') : null;
+        const codigo = `${cat.slice(0, 3).toUpperCase()}-${format(new Date(), 'yyMMdd')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const obs = [
+          `Importado em lote de "${arq.nome}" (${faixa(it)}). ${marca(arq, it)}`,
+          it.dados.outraParte && !outro ? `${cat === 'inquilino' ? 'Proprietário/locador' : 'Outra parte'} no contrato: ${it.dados.outraParte}` : '',
+        ].filter(Boolean).join('\n');
+        const { data: contrato, error: e2 } = await supabase.from('contracts').insert({
+          codigo, categoria: cat, pasta: cat,
+          tipo: cat === 'inquilino' ? 'locacao' : /intermedia/i.test(it.motivo) ? 'intermediacao' : 'administracao',
+          status: 'ativo', status_contrato: 'em_contrato',
+          cliente_id: cli.id,
+          proprietario_vinculado_id: cat === 'inquilino' ? outro?.id ?? null : null,
+          inquilino_vinculado_id: cat === 'proprietario' ? outro?.id ?? null : null,
+          endereco_imovel: it.dados.endereco || null,
+          data_inicio: inicio, data_fim: fim, prazo_meses: it.dados.prazoMeses || null,
+          data_pagamento_acordado: it.dados.diaPagamento, valor: it.dados.valor,
+          arquivo_url: caminho, observacoes: obs, responsavel_cadastro_id: user?.id ?? null,
+        }).select('id').single();
+        if (e2) throw e2;
+        await supabase.from('documents').insert({
+          nome: `Contrato ${codigo} – ${it.dados.nome}`, tipo: 'contrato_assinado', categoria: 'contratos', status: 'ativo', pasta: 'contratos',
+          cliente_id: cli.id, contrato_id: contrato.id, endereco: it.dados.endereco || null, url: caminho,
+        });
+        ok++;
+      } catch (e) {
+        erros.push(`${it.dados.nome || 'Sem nome'} (${arq.nome}, ${faixa(it)}): ${friendlyError(e, 'erro ao salvar')}`);
+      }
+    }
+    setProgresso({ feito: validos.length, total: validos.length, texto: '' });
+    setResultado({ ok, erros, clientesNovos: novos });
+    setEtapa('pronto');
+    if (ok) onConcluido?.();
+  };
+
+  // ---------------------------------------------------------------- tela
+  const pct = progresso.total ? Math.round((progresso.feito / progresso.total) * 100) : 0;
+  return (
+    <Dialog open={open} onOpenChange={(o) => { if (etapa === 'salvando' || etapa === 'lendo') return; onOpenChange(o); }}>
+      <DialogContent className="max-w-4xl max-h-[92vh] overflow-y-auto [&>*]:min-w-0">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><FileStack className="h-5 w-5" />Importar vários contratos</DialogTitle>
+          <DialogDescription>
+            Envie um ou mais PDFs com vários contratos dentro. O CRM separa cada contrato e diz se é de inquilino ou de proprietário. Você confere antes de salvar.
+          </DialogDescription>
+        </DialogHeader>
+
+        {etapa === 'escolher' && (
+          <label
+            className={cn('block cursor-pointer rounded-xl border-2 border-dashed p-10 text-center transition-colors hover:border-primary/50', arrastando && 'border-primary bg-primary/5')}
+            onDragOver={(e) => { e.preventDefault(); setArrastando(true); }}
+            onDragLeave={() => setArrastando(false)}
+            onDrop={(e) => { e.preventDefault(); setArrastando(false); ler(Array.from(e.dataTransfer.files)); }}
+          >
+            <Upload className="mx-auto mb-3 h-10 w-10 text-muted-foreground" />
+            <p className="font-medium">{arrastando ? 'Solte os PDFs aqui' : 'Clique ou arraste os PDFs para cá'}</p>
+            <p className="mt-1 text-sm text-muted-foreground">Pode mandar vários arquivos de uma vez, cada um com vários contratos.</p>
+            <input ref={entrada} type="file" accept="application/pdf,.pdf" multiple className="hidden"
+              onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; ler(f); }} />
+          </label>
+        )}
+
+        {(etapa === 'lendo' || etapa === 'salvando') && (
+          <div className="space-y-3 py-8 text-center">
+            <Loader2 className="mx-auto h-8 w-8 animate-spin text-primary" />
+            <p className="font-medium">{etapa === 'lendo' ? 'Lendo os contratos…' : 'Salvando os contratos…'}</p>
+            <div className="mx-auto h-2 max-w-md overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><div className="h-full bg-primary transition-[width]" style={{ width: `${pct}%` }} /></div>
+            <p className="truncate text-sm text-muted-foreground">
+              {progresso.texto} {progresso.total ? `(${progresso.feito} de ${progresso.total}${etapa === 'lendo' ? ' páginas' : ''})` : ''}
+            </p>
+          </div>
+        )}
+
+        {etapa === 'revisar' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
+              <b>{itens.length} contrato{itens.length === 1 ? '' : 's'} encontrado{itens.length === 1 ? '' : 's'}</b>
+              <span className="text-muted-foreground">em {arquivos.length} arquivo{arquivos.length === 1 ? '' : 's'}:</span>
+              <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-blue-700 dark:text-blue-300">{contagem.inq} de inquilino</span>
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-800 dark:text-amber-300">{contagem.prop} de proprietário</span>
+              {pendentes.length > 0 && <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">{pendentes.length} para completar</span>}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Confira cada um. Se o CRM juntou dois contratos, abra "Ver páginas" e use "Começa outro contrato aqui". Se separou um contrato em dois, use "Juntar com o de cima".
+            </p>
+
+            <ul className="space-y-2">
+              {itens.map((it, idx) => {
+                const cliente = acharCliente(it.dados.nome, it.categoria);
+                const arq = arquivos[it.paginas[0].arquivo];
+                const falta = !it.ignorar && (!it.categoria || !it.dados.nome.trim());
+                return (
+                  <li key={it.id} className={cn('rounded-xl border p-3', it.ignorar && 'opacity-50', falta && 'border-destructive/50')}>
+                    <div className="flex gap-3">
+                      <div className="hidden w-[84px] shrink-0 sm:block">
+                        <div className="aspect-[3/4] overflow-hidden rounded-md border bg-muted">
+                          {it.thumb ? <img src={it.thumb} alt="" className="h-full w-full object-cover object-top" /> : <FileText className="m-auto mt-8 h-6 w-6 text-muted-foreground" />}
+                        </div>
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-2 text-sm font-semibold">
+                            <input type="checkbox" checked={!it.ignorar} onChange={(e) => mudar(it.id, { ignorar: !e.target.checked })} className="h-4 w-4" />
+                            Contrato {idx + 1}
+                          </label>
+                          <span className="truncate text-xs text-muted-foreground">{arq?.nome} · {faixa(it)}</span>
+                          {it.jaImportado && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">já importado antes</span>}
+                          {it.semTexto && <span className="flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-800 dark:text-amber-300"><AlertTriangle className="h-3 w-3" />escaneado, preencha à mão</span>}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div role="radiogroup" aria-label="Tipo do contrato" className="inline-grid grid-cols-2 gap-1 rounded-lg border bg-muted/40 p-1">
+                            {(['inquilino', 'proprietario'] as Categoria[]).map((c) => (
+                              <button key={c} type="button" role="radio" aria-checked={it.categoria === c}
+                                onClick={() => mudar(it.id, { categoria: c })}
+                                className={cn('rounded-md px-3 py-1 text-xs font-medium', it.categoria === c ? 'bg-background shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
+                                {rotulo[c]}
+                              </button>
+                            ))}
+                          </div>
+                          <span className="text-[11px] text-muted-foreground">{it.motivo}</span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label className="text-xs">{it.categoria === 'proprietario' ? 'Proprietário' : 'Inquilino'}</Label>
+                            <Input value={it.dados.nome} onChange={(e) => mudarDados(it.id, { nome: e.target.value })} placeholder="Nome completo" className="h-9" />
+                            {it.dados.nome.trim() && it.categoria && (
+                              <p className={cn('flex items-center gap-1 text-[11px]', cliente ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground')}>
+                                {cliente ? <><UserCheck className="h-3 w-3" />Já cadastrado em Clientes</> : <><UserPlus className="h-3 w-3" />Vai ser cadastrado como {rotulo[it.categoria].toLowerCase()} (sem WhatsApp)</>}
+                              </p>
+                            )}
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Endereço do imóvel</Label>
+                            <Input value={it.dados.endereco} onChange={(e) => mudarDados(it.id, { endereco: e.target.value })} className="h-9" />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                          <div className="space-y-1">
+                            <Label className="text-xs">Valor (R$)</Label>
+                            <Input defaultValue={brl(it.dados.valor)} onBlur={(e) => mudarDados(it.id, { valor: numBR(e.target.value) })} inputMode="decimal" className="h-9" />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Início</Label>
+                            <Input type="date" value={it.dados.dataInicio} onChange={(e) => mudarDados(it.id, { dataInicio: e.target.value })} className="h-9" />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Prazo (meses)</Label>
+                            <Input type="number" min={1} value={it.dados.prazoMeses ?? ''} onChange={(e) => mudarDados(it.id, { prazoMeses: e.target.value ? Number(e.target.value) : null })} className="h-9" />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Dia do pagamento</Label>
+                            <Input type="number" min={1} max={31} value={it.dados.diaPagamento ?? ''} onChange={(e) => mudarDados(it.id, { diaPagamento: e.target.value ? Number(e.target.value) : null })} className="h-9" />
+                          </div>
+                        </div>
+                        {it.dados.outraParte && (
+                          <p className="text-[11px] text-muted-foreground">
+                            {it.categoria === 'inquilino' ? 'Proprietário/locador' : 'Outra parte'} no contrato: <b>{it.dados.outraParte}</b>
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap gap-1">
+                          <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAberto(aberto === it.id ? null : it.id)}>
+                            {aberto === it.id ? <ChevronUp className="mr-1 h-3.5 w-3.5" /> : <ChevronDown className="mr-1 h-3.5 w-3.5" />}Ver páginas ({it.paginas.length})
+                          </Button>
+                          {idx > 0 && itens[idx - 1].paginas[0].arquivo === it.paginas[0].arquivo && (
+                            <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => juntarComAnterior(idx)}>
+                              <Merge className="mr-1 h-3.5 w-3.5" />Juntar com o de cima
+                            </Button>
+                          )}
+                        </div>
+
+                        {aberto === it.id && (
+                          <div className="flex gap-2 overflow-x-auto pb-1">
+                            {it.paginas.map((p, pos) => {
+                              const src = miniPaginas[`${p.arquivo}:${p.pagina}`];
+                              return (
+                                <div key={p.pagina} className="w-[96px] shrink-0 space-y-1">
+                                  <div className="aspect-[3/4] overflow-hidden rounded border bg-muted">
+                                    {src ? <img src={src} alt={`Página ${p.pagina + 1}`} className="h-full w-full object-cover object-top" /> : <Loader2 className="m-auto mt-8 h-4 w-4 animate-spin text-muted-foreground" />}
+                                  </div>
+                                  <p className="text-center text-[10px] text-muted-foreground">pág. {p.pagina + 1}</p>
+                                  {pos > 0 && (
+                                    <Button type="button" size="sm" variant="outline" className="h-auto w-full whitespace-normal px-1 py-1 text-[10px] leading-tight" onClick={() => dividirEm(idx, pos)}>
+                                      <Scissors className="mr-1 h-3 w-3 shrink-0" />Começa outro contrato aqui
+                                    </Button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            <div className="sticky -bottom-6 -mx-6 -mb-6 flex flex-wrap items-center justify-between gap-2 border-t bg-background px-6 py-3">
+              <Button type="button" variant="ghost" onClick={() => { setEtapa('escolher'); setItens([]); }}>
+                <Trash2 className="mr-1 h-4 w-4" />Trocar arquivos
+              </Button>
+              <Button type="button" onClick={salvar} disabled={!validos.length}>
+                Salvar {validos.length} contrato{validos.length === 1 ? '' : 's'}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {etapa === 'pronto' && (
+          <div className="space-y-4 py-4">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="h-6 w-6 shrink-0 text-green-600" />
+              <div>
+                <p className="font-semibold">{resultado.ok} contrato{resultado.ok === 1 ? '' : 's'} importado{resultado.ok === 1 ? '' : 's'}</p>
+                <p className="text-sm text-muted-foreground">
+                  Já estão nas abas Inquilino e Proprietário, cada um com o seu PDF.
+                  {resultado.clientesNovos > 0 && ` ${resultado.clientesNovos} cliente${resultado.clientesNovos === 1 ? '' : 's'} novo${resultado.clientesNovos === 1 ? '' : 's'} cadastrado${resultado.clientesNovos === 1 ? '' : 's'} só com o nome: complete o WhatsApp em Clientes.`}
+                </p>
+              </div>
+            </div>
+            {resultado.erros.length > 0 && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm">
+                <p className="mb-1 font-semibold text-destructive">{resultado.erros.length} não foram salvos:</p>
+                <ul className="list-disc space-y-0.5 pl-5 text-xs">{resultado.erros.map((e) => <li key={e}>{e}</li>)}</ul>
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => { setEtapa('escolher'); setItens([]); setArquivos([]); }}>Importar mais</Button>
+              <Button type="button" onClick={() => onOpenChange(false)}>Concluir</Button>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+};

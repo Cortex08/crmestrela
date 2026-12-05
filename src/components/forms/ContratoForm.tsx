@@ -256,6 +256,8 @@ export function ContratoForm({ onSuccess, categoria, contratoId }: Props) {
             <SelectTrigger><SelectValue placeholder="Selecione o tipo" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="locacao">Locação</SelectItem>
+              <SelectItem value="administracao">Administração de imóvel</SelectItem>
+              <SelectItem value="intermediacao">Intermediação / venda</SelectItem>
               <SelectItem value="trabalho">Trabalho</SelectItem>
               <SelectItem value="prestacao_servicos">Prestação de Serviços</SelectItem>
               <SelectItem value="parceria">Parceria</SelectItem>
