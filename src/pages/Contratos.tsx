@@ -43,7 +43,21 @@ const TIPO_LABEL: Record<string, string> = {
   locacao: 'Locação', administracao: 'Administração', intermediacao: 'Intermediação / venda', trabalho: 'Trabalho',
   prestacao_servicos: 'Prestação de serviços', parceria: 'Parceria', outro: 'Outro',
 };
-const FILTROS_INICIAIS = { origem: 'todos', tipo: 'todos', arquivo: 'todos', vencimento: 'todos', cliente: 'todos', ordem: 'recentes' };
+const FILTROS_INICIAIS = { origem: 'todos', tipo: 'todos', arquivo: 'todos', vencimento: 'todos', cliente: 'todos', bairro: 'todos', valorMin: '', valorMax: '', ordem: 'recentes' };
+
+// bairro a partir do endereço: "Rua X, 15 - Jardim Varginha" / "Rua : X n° 30 Bairro: Jd São Judas Tadeu"
+const ABREV: [RegExp, string][] = [[/^(jd|jard)\.?\s+/i, 'Jardim '], [/^pq\.?\s+/i, 'Parque '], [/^vl\.?\s+/i, 'Vila '], [/^res\.?\s+/i, 'Residencial '], [/^cj\.?\s+/i, 'Conjunto ']];
+const capitalizar = (t: string) => t.toLowerCase().replace(/(^|\s)(\p{L})/gu, (_, a, b) => a + b.toUpperCase()).replace(/\s(Da|De|Do|Das|Dos|E)\s/g, (m) => m.toLowerCase());
+const bairroDe = (endereco: string | null): string => {
+  if (!endereco || /CNPJ|inscrit/i.test(endereco)) return '';
+  let b = (endereco.match(/bairro\s*:?\s*(.+)$/i) || endereco.match(/\d+[A-Za-z]?\b[^-–]*\s[-–]\s*([^-–]+)$/) || [])[1] || '';
+  b = b.replace(/[,/].*$/, '').replace(/\s*\b(CEP|Guarulhos|S[ãa]o Paulo|SP)\b.*$/i, '').replace(/[.\s]+$/, '').trim();
+  if (b.length < 3 || /\d{3}/.test(b)) return '';
+  for (const [r, v] of ABREV) b = b.replace(r, v);
+  return capitalizar(b.replace(/\s+/g, ' '));
+};
+const chaveBairro = (b: string) => b.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const numero = (v: string) => { const n = Number(v.replace(/\./g, '').replace(',', '.')); return v.trim() && !Number.isNaN(n) ? n : null; };
 const ehImportado = (c: any) => typeof c.observacoes === 'string' && c.observacoes.includes('[lote:');
 const diasAte = (d: string | null) => (d ? Math.floor((parseISO(d).getTime() - Date.now()) / 86400000) : null);
 
@@ -137,6 +151,14 @@ const Contratos = () => {
       const semCliente = c.categoria === 'funcionario' ? !c.funcionario_id : c.categoria === 'parceria' ? !c.parceria_nome : !c.cliente_id;
       if (filtros.cliente === 'sem' && !semCliente) return false;
       if (filtros.cliente === 'com' && semCliente) return false;
+      if (filtros.bairro !== 'todos') {
+        const b = bairroDe(c.endereco_imovel);
+        if (filtros.bairro === 'sem' ? !!b : chaveBairro(b) !== filtros.bairro) return false;
+      }
+      const vMin = numero(filtros.valorMin), vMax = numero(filtros.valorMax);
+      if ((vMin !== null || vMax !== null) && !c.valor) return false;
+      if (vMin !== null && Number(c.valor) < vMin) return false;
+      if (vMax !== null && Number(c.valor) > vMax) return false;
       if (filtros.vencimento !== 'todos') {
         const d = diasAte(c.data_fim);
         if (filtros.vencimento === 'sem_data') { if (d !== null) return false; }
@@ -155,6 +177,20 @@ const Contratos = () => {
     };
     return filtros.ordem === 'recentes' ? lista : [...lista].sort(ord[filtros.ordem]);
   }, [contracts, debounced, statusFilter, activeTab, filtros, documentCounts]);
+
+  // bairros que existem nos contratos (com quantos tem em cada), para o filtro de região
+  const bairros = useMemo(() => {
+    const m = new Map<string, { nome: string; n: number }>();
+    let sem = 0;
+    contracts.forEach((c: any) => {
+      const b = bairroDe(c.endereco_imovel);
+      if (!b) { sem++; return; }
+      const k = chaveBairro(b);
+      const x = m.get(k);
+      if (x) x.n++; else m.set(k, { nome: b, n: 1 });
+    });
+    return { lista: [...m].sort((a, b) => a[1].nome.localeCompare(b[1].nome, 'pt-BR')), sem };
+  }, [contracts]);
 
   const idsFiltrados = useMemo(() => filtered.map((c: any) => c.id), [filtered]);
   const selecionadosVisiveis = idsFiltrados.filter((id: string) => selecionados.has(id));
@@ -280,6 +316,7 @@ const Contratos = () => {
               ['Vencimento', filtros.vencimento, (v: string) => setFiltro('vencimento', v), [['todos', 'Qualquer data'], ['vencidos', 'Já vencidos'], ['30', 'Vencem em até 30 dias'], ['60', 'Vencem em até 60 dias'], ['90', 'Vencem em até 90 dias'], ['sem_data', 'Sem data de fim']]],
               ['Arquivo do contrato', filtros.arquivo, (v: string) => setFiltro('arquivo', v), [['todos', 'Todos'], ['com', 'Com arquivo'], ['sem', 'Sem arquivo']]],
               ['Cliente', filtros.cliente, (v: string) => setFiltro('cliente', v), [['todos', 'Todos'], ['com', 'Com cliente'], ['sem', 'Sem cliente definido']]],
+              ['Região (bairro)', filtros.bairro, (v: string) => setFiltro('bairro', v), [['todos', 'Todos os bairros'], ...bairros.lista.map(([k, x]) => [k, `${x.nome} (${x.n})`]), ['sem', `Sem bairro no endereço (${bairros.sem})`]]],
               ['Origem', filtros.origem, (v: string) => setFiltro('origem', v), [['todos', 'Todos'], ['importados', 'Importados (vários de uma vez)'], ['manuais', 'Cadastrados à mão']]],
             ] as [string, string, (v: string) => void, string[][]][]).map(([rotulo, valor, onChange, opcoes]) => (
               <div key={rotulo} className="space-y-1">
@@ -290,6 +327,14 @@ const Contratos = () => {
                 </Select>
               </div>
             ))}
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-muted-foreground">Valor (R$)</p>
+              <div className="flex items-center gap-2">
+                <Input inputMode="decimal" placeholder="De" value={filtros.valorMin} onChange={(e) => setFiltro('valorMin', e.target.value.replace(/[^\d.,]/g, ''))} />
+                <span className="text-xs text-muted-foreground">até</span>
+                <Input inputMode="decimal" placeholder="Até" value={filtros.valorMax} onChange={(e) => setFiltro('valorMax', e.target.value.replace(/[^\d.,]/g, ''))} />
+              </div>
+            </div>
             {filtrosAtivos > 0 && (
               <div className="flex items-end">
                 <Button variant="ghost" size="sm" onClick={() => { setFiltros((f) => ({ ...FILTROS_INICIAIS, ordem: f.ordem })); setStatusFilter('todos'); }}>

@@ -152,8 +152,10 @@ export const extrairDados = (texto: string, categoria: Categoria | null): DadosC
 
   // endereço do imóvel: "situado à Rua X, nº 87, Bairro" / "imóvel localizado na Avenida ..."
   const corrido = t.replace(/\s+/g, ' ');
-  const end = corrido.match(/(?:situad[oa]|localizad[oa]|sito|sita|imóvel\s+(?:da|na|à|a))\s*(?:na|no|à|a|em)?\s*((?:Rua|R\.|Avenida|Av\.?|Estrada|Travessa|Alameda|Praça|Viela|Largo)\s+[^\n;]{3,120}?)(?=\s*(?:,?\s*[-–]?\s*CEP|;|(?<!\b(?:Jd|Jard|Vl|Pq|Av|R|Res|Cj|Lt|Qd|N|Nº|Sta|Sto|Dr|Prof|Est|Tv|Al))\.\s|$|,?\s*(?:S[ãa]o Paulo|SP)\b|\s+CL[ÁA]USULA))/i)
-    || corrido.match(/((?:Rua|Avenida|Av\.|Estrada|Travessa|Alameda)\s+[A-ZÀ-Úa-zà-ú' ]{3,60},?\s*(?:n[ºo°.]*\s*)?\d{1,5}[^\n;]{0,60})/);
+  // o endereço da imobiliária ("Rua X, 33, inscrita no CNPJ...") não é o do imóvel
+  const daEmpresa = (e: string) => /CNPJ|inscrit|neste ato|represent/i.test(e);
+  const end = [...corrido.matchAll(new RegExp(/(?:situad[oa]|localizad[oa]|sito|sita|imóvel\s+(?:da|na|à|a))\s*(?:na|no|à|a|em)?\s*((?:Rua|R\.|Avenida|Av\.?|Estrada|Travessa|Alameda|Praça|Viela|Largo)\s+[^\n;]{3,120}?)(?=\s*(?:,?\s*[-–]?\s*CEP|;|(?<!\b(?:Jd|Jard|Vl|Pq|Av|R|Res|Cj|Lt|Qd|N|Nº|Sta|Sto|Dr|Prof|Est|Tv|Al))\.\s|$|,?\s*(?:S[ãa]o Paulo|SP)\b|\s+CL[ÁA]USULA))/i.source, 'gi')), ...corrido.matchAll(new RegExp(/((?:Rua|Avenida|Av\.|Estrada|Travessa|Alameda)\s+[A-ZÀ-Úa-zà-ú' ]{3,60},?\s*(?:n[ºo°.]*\s*)?\d{1,5}[^\n;]{0,60})/.source, 'g'))]
+    .find((m) => !daEmpresa(m[1]));
   const endereco = end ? end[1].replace(/\s+/g, ' ').replace(/[,.\s]+$/, '').trim() : '';
 
   // valor do aluguel (ou da taxa, no de administração): o primeiro R$ perto de "aluguel"/"valor mensal"
