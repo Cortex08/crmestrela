@@ -32,6 +32,7 @@ const ContasPagar = lazy(() => import('./pages/ContasPagar'));
 const ControlePagamentos = lazy(() => import('./pages/ControlePagamentos'));
 const Funcionarios = lazy(() => import('./pages/Funcionarios'));
 const Ponto = lazy(() => import('./pages/Ponto'));
+const PainelPonto = lazy(() => import('./pages/PainelPonto'));
 const PontoQuiosque = lazy(() => import('./pages/PontoQuiosque'));
 const RelatorioPonto = lazy(() => import('./pages/RelatorioPonto'));
 const BancoHoras = lazy(() => import('./pages/BancoHoras'));
@@ -103,6 +104,7 @@ const App = () => (
                 <Route path="/controle-pagamentos" element={page(<ControlePagamentos />, 'financeiro')} />
                 <Route path="/funcionarios" element={page(<Funcionarios />, 'funcionarios')} />
                 <Route path="/ponto" element={page(<Ponto />)} />
+                <Route path="/painel-ponto" element={page(<PainelPonto />, 'funcionarios')} />
                 <Route path="/quiosque" element={page(<PontoQuiosque />)} />
                 <Route path="/relatorio-ponto" element={page(<RelatorioPonto />, 'funcionarios')} />
                 <Route path="/banco-horas" element={page(<BancoHoras />, 'banco_horas')} />

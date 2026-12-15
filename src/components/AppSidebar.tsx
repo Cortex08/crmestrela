@@ -1,7 +1,7 @@
 import {
   Home, Users, Building2, TrendingUp, Calendar, DollarSign, FileText, FolderOpen,
   Key, MessageSquare, UserCog, Receipt, UsersRound, AlertCircle, Calculator, ShieldCheck, Globe, Clock,
-  Bell, BarChart3, ClipboardList, MapPin, FileWarning, FileBarChart, Headphones, Wallet, Monitor,
+  Bell, BarChart3, ClipboardList, MapPin, FileWarning, FileBarChart, Headphones, Wallet, Monitor, Gauge,
 } from 'lucide-react';
 import { NavLink } from '@/components/NavLink';
 import {
@@ -60,6 +60,7 @@ const menuSections: MenuSection[] = [
     label: 'RH', icon: UsersRound, items: [
       { title: 'Funcionários', url: '/funcionarios', icon: UsersRound, module: 'funcionarios' },
       { title: 'Ponto', url: '/ponto', icon: Clock },
+      { title: 'Painel do Dia', url: '/painel-ponto', icon: Gauge, module: 'funcionarios' },
       { title: 'Relatório Ponto', url: '/relatorio-ponto', icon: ClipboardList, module: 'funcionarios' },
       { title: 'Banco de Horas', url: '/banco-horas', icon: Wallet, module: 'banco_horas' },
       { title: 'Folha Pagamento', url: '/folha-pagamento', icon: DollarSign, module: 'folha_pagamento' },

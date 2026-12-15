@@ -42,7 +42,7 @@ const blank = {
   nome: '', email: '', telefone: '', data_nascimento: '', endereco: '', cpf: '', rg: '',
   departamento: 'comercial', cargo: 'prospeccao', status: 'ativo', tipo_contrato: '',
   data_admissao: '', data_saida: '', horario_trabalho: '', pausas: '',
-  hr_entrada: '', hr_saida_almoco: '', hr_retorno_almoco: '', hr_saida: '',
+  hr_entrada: '', hr_saida_almoco: '', hr_retorno_almoco: '', hr_saida: '', tolerancia_min: '10',
   salario_fixo: '', comissao_acordada: '', chave_pix: '', banco: '', agencia: '', conta: '',
 };
 
@@ -70,6 +70,7 @@ export function FuncionarioForm({ funcionario, onSuccess, onCancel }: Props) {
       banco: s(funcionario.banco), agencia: s(funcionario.agencia), conta: s(funcionario.conta),
       hr_entrada: s(funcionario.hr_entrada).slice(0, 5), hr_saida_almoco: s(funcionario.hr_saida_almoco).slice(0, 5),
       hr_retorno_almoco: s(funcionario.hr_retorno_almoco).slice(0, 5), hr_saida: s(funcionario.hr_saida).slice(0, 5),
+      tolerancia_min: funcionario.tolerancia_min != null ? String(funcionario.tolerancia_min) : '10',
     });
     setDias(Array.isArray(funcionario.dias_trabalho) && funcionario.dias_trabalho.length ? funcionario.dias_trabalho : [1, 2, 3, 4, 5]);
   }, [funcionario]);
@@ -117,6 +118,7 @@ export function FuncionarioForm({ funcionario, onSuccess, onCancel }: Props) {
           : n(f.horario_trabalho),
         pausas: f.hr_saida_almoco && f.hr_retorno_almoco ? `${f.hr_saida_almoco} às ${f.hr_retorno_almoco}` : n(f.pausas),
         hr_entrada: n(f.hr_entrada), hr_saida_almoco: n(f.hr_saida_almoco), hr_retorno_almoco: n(f.hr_retorno_almoco), hr_saida: n(f.hr_saida),
+        tolerancia_min: Math.min(120, Math.max(0, toNumber(f.tolerancia_min) ?? 10)),
         dias_trabalho: dias.length ? dias : [1, 2, 3, 4, 5], salario_fixo: salario, comissao_acordada: n(f.comissao_acordada),
         chave_pix: n(f.chave_pix), banco: n(f.banco), agencia: n(f.agencia), conta: n(f.conta),
       };
@@ -260,6 +262,9 @@ export function FuncionarioForm({ funcionario, onSuccess, onCancel }: Props) {
             {field('hr_saida_almoco', 'Início do almoço', { type: 'time' })}
             {field('hr_retorno_almoco', 'Fim do almoço', { type: 'time' })}
             {field('hr_saida', 'Saída', { type: 'time' })}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {field('tolerancia_min', 'Tolerância de atraso (minutos)', { type: 'number', min: 0, max: 120 })}
           </div>
           <div className="space-y-1">
             <Label className="text-xs">Dias de trabalho</Label>
