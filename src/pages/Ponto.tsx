@@ -43,7 +43,6 @@ function PontoConteudo() {
   const { canRead, canUpdate } = usePermissions();
   const gestor = canRead('funcionarios');
   const qc = useQueryClient();
-  useEffect(() => { carregarFaceApi().catch(() => {}); }, []); // prepara o reconhecimento antes de alguém chegar
   const [agora, setAgora] = useState(new Date());
   const [mes, setMes] = useState(new Date());
   const [sel, setSel] = useState(MEU);
@@ -53,8 +52,6 @@ function PontoConteudo() {
   const [cadastroOpen, setCadastroOpen] = useState(false);
 
   useEffect(() => { const t = setInterval(() => setAgora(new Date()), 1000); return () => clearInterval(t); }, []);
-  // baixa e aquece o reconhecimento facial em segundo plano, para a câmera abrir rápido
-  useEffect(() => { const t = setTimeout(() => { import('@/lib/face').then((m) => m.carregarFaceApi()).catch(() => {}); }, 800); return () => clearTimeout(t); }, []);
 
   const { data: meuFunc, isLoading: loadingFunc } = useQuery({
     queryKey: ['current-employee', user?.id],
@@ -96,6 +93,14 @@ function PontoConteudo() {
     },
   });
   const meuRosto = !!meuFunc?.id && rostos.some((r) => r.employee_id === meuFunc.id);
+
+  // só baixa e aquece o reconhecimento facial para quem ainda não tem rosto cadastrado (vai precisar dele logo ali, no botão "Cadastrar");
+  // quem já tem rosto não usa mais isso aqui (o ponto agora só é batido no quiosque), então não baixa os modelos à toa
+  useEffect(() => {
+    if (sel !== MEU || !meuFunc || meuRosto) return;
+    const t = setTimeout(() => { carregarFaceApi().catch(() => {}); }, 800);
+    return () => clearTimeout(t);
+  }, [sel, meuFunc, meuRosto]);
 
   const proprio = sel === MEU;
   const empId = proprio ? meuFunc?.id : sel;
