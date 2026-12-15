@@ -39,7 +39,7 @@ const horarioHoje = (hhmmss: string) => {
   return d;
 };
 
-export default function PainelPonto() {
+function PainelPontoConteudo() {
   const [agora, setAgora] = useState(new Date());
   useEffect(() => { const t = setInterval(() => setAgora(new Date()), 30000); return () => clearInterval(t); }, []);
 
@@ -121,7 +121,7 @@ export default function PainelPonto() {
   const atualizando = ff || fr;
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
@@ -208,6 +208,12 @@ export default function PainelPonto() {
           </Card>
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }
+
+export default function PainelPonto() {
+  return <DashboardLayout><PainelPontoConteudo /></DashboardLayout>;
+}
+
+export { PainelPontoConteudo };

@@ -25,7 +25,7 @@ import { Clock, Plus, TrendingUp, TrendingDown, AlertTriangle, History, Search, 
 
 const blank = () => ({ employee_id: '', tipo: 'credito', horas: '', descricao: '', data_referencia: format(new Date(), 'yyyy-MM-dd') });
 
-export default function BancoHoras() {
+function BancoHorasConteudo() {
   const { canCreate, canDelete } = usePermissions();
   const qc = useQueryClient();
   const [busca, setBusca] = useState('');
@@ -140,7 +140,7 @@ export default function BancoHoras() {
   );
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
@@ -294,6 +294,12 @@ export default function BancoHoras() {
       </Dialog>
 
       <ConfirmDialog open={!!del} onOpenChange={(o) => !o && setDel(null)} title="Excluir transação?" description="O saldo do funcionário será recalculado sem este lançamento." onConfirm={excluir} />
-    </DashboardLayout>
+    </>
   );
 }
+
+export default function BancoHoras() {
+  return <DashboardLayout><BancoHorasConteudo /></DashboardLayout>;
+}
+
+export { BancoHorasConteudo };

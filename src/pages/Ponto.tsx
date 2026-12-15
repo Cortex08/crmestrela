@@ -48,7 +48,7 @@ const pegarLocalizacao = () =>
     );
   });
 
-export default function Ponto() {
+function PontoConteudo() {
   const { user } = useAuth();
   const { canRead, canUpdate } = usePermissions();
   const gestor = canRead('funcionarios');
@@ -84,6 +84,16 @@ export default function Ponto() {
       const { data, error } = await supabase.from('employees').select('id, nome').eq('status', 'ativo').order('nome');
       if (error) throw error;
       return data || [];
+    },
+  });
+
+  const { data: saldoBanco } = useQuery({
+    queryKey: ['meu-saldo-banco-horas', meuFunc?.id],
+    enabled: !!meuFunc?.id,
+    queryFn: async () => {
+      const { data, error } = await supabase.rpc('meu_saldo_banco_horas');
+      if (error) throw error;
+      return data as { saldo_atual: number; ultima_atualizacao: string | null } | null;
     },
   });
 
@@ -171,7 +181,7 @@ export default function Ponto() {
   };
 
   if (loadingFunc) {
-    return <DashboardLayout><div className="flex items-center justify-center h-[60vh]"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></div></DashboardLayout>;
+    return <div className="flex items-center justify-center h-[60vh]"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></div>;
   }
 
   const semVinculo = (
@@ -187,13 +197,13 @@ export default function Ponto() {
   );
 
   if (!meuFunc && !gestor) {
-    return <DashboardLayout><div className="max-w-2xl mx-auto py-6">{semVinculo}</div></DashboardLayout>;
+    return <div className="max-w-2xl mx-auto py-6">{semVinculo}</div>;
   }
 
   const nomeVisto = proprio ? meuFunc?.nome || 'Meu Ponto' : funcs.find((e: any) => e.id === sel)?.nome || 'Funcionário';
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-2xl mx-auto space-y-6">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -224,6 +234,21 @@ export default function Ponto() {
                 <span>Seu rosto ainda não está cadastrado. Cadastre para bater o ponto com reconhecimento facial; sem ele, o ponto fica marcado como "sem verificação".</span>
               </div>
               <Button size="sm" onClick={() => setCadastroOpen(true)}><ScanFace className="h-4 w-4 mr-1" />Cadastrar meu rosto</Button>
+            </CardContent>
+          </Card>
+        )}
+
+        {proprio && meuFunc && saldoBanco && Number(saldoBanco.saldo_atual) !== 0 && (
+          <Card className={cn('border', Number(saldoBanco.saldo_atual) < 0 ? 'border-red-300 bg-red-50/60 dark:bg-red-950/20' : 'border-green-300 bg-green-50/60 dark:bg-green-950/20')}>
+            <CardContent className="py-3 px-4 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 text-sm">
+                <Clock className="h-4 w-4 shrink-0" />
+                <span>
+                  {Number(saldoBanco.saldo_atual) < 0
+                    ? <>Você está <strong className="text-red-700 dark:text-red-400">devendo {fmtMin(Math.abs(Number(saldoBanco.saldo_atual)) * 60)}</strong> no banco de horas.</>
+                    : <>Você tem <strong className="text-green-700 dark:text-green-400">{fmtMin(Number(saldoBanco.saldo_atual) * 60)} a compensar</strong> no banco de horas.</>}
+                </span>
+              </div>
             </CardContent>
           </Card>
         )}
@@ -411,6 +436,12 @@ export default function Ponto() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </DashboardLayout>
+    </>
   );
 }
+
+export default function Ponto() {
+  return <DashboardLayout><PontoConteudo /></DashboardLayout>;
+}
+
+export { PontoConteudo };

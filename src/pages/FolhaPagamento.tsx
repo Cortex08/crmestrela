@@ -27,7 +27,7 @@ import { DollarSign, Plus, Calculator, Download, TrendingUp, Users, Check, Refre
 const NUMS = ['salario_base', 'comissoes', 'horas_extras_qtd', 'horas_extras_valor', 'bonus', 'descontos'] as const;
 const blank = () => ({ employee_id: '', salario_base: '', comissoes: '', horas_extras_qtd: '', horas_extras_valor: '', bonus: '', descontos: '', descricao_descontos: '', observacoes: '', status: 'calculado' });
 
-export default function FolhaPagamento() {
+function FolhaPagamentoConteudo() {
   const { canCreate, canUpdate, canDelete, canRead } = usePermissions();
   const qc = useQueryClient();
   const [mes, setMes] = useState(format(new Date(), 'yyyy-MM'));
@@ -168,7 +168,7 @@ export default function FolhaPagamento() {
   );
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
@@ -303,6 +303,12 @@ export default function FolhaPagamento() {
       </Dialog>
 
       <ConfirmDialog open={!!del} onOpenChange={(o) => !o && setDel(null)} title="Excluir folha?" description={`A folha de ${del?.employees?.nome} neste mês será apagada.`} onConfirm={excluir} />
-    </DashboardLayout>
+    </>
   );
 }
+
+export default function FolhaPagamento() {
+  return <DashboardLayout><FolhaPagamentoConteudo /></DashboardLayout>;
+}
+
+export { FolhaPagamentoConteudo };

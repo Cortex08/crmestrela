@@ -25,7 +25,7 @@ import { ChevronLeft, ChevronRight, ChevronDown, Download, Pencil, Plus, Trash2,
 const CAMPOS = [['entrada', 'Entrada'], ['saida_almoco', 'Saída almoço'], ['retorno_almoco', 'Retorno almoço'], ['saida', 'Saída']] as const;
 type Campo = (typeof CAMPOS)[number][0];
 
-const RelatorioPonto = () => {
+const RelatorioPontoConteudo = () => {
   const { canCreate, canUpdate, canDelete } = usePermissions();
   const qc = useQueryClient();
   const [mes, setMes] = useState(new Date());
@@ -131,7 +131,7 @@ const RelatorioPonto = () => {
   );
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
@@ -272,8 +272,12 @@ const RelatorioPonto = () => {
       </Dialog>
 
       <ConfirmDialog open={!!del} onOpenChange={(o) => !o && setDel(null)} title="Excluir registro de ponto?" description="Esta ação não pode ser desfeita." onConfirm={excluir} />
-    </DashboardLayout>
+    </>
   );
 };
 
-export default RelatorioPonto;
+export default function RelatorioPonto() {
+  return <DashboardLayout><RelatorioPontoConteudo /></DashboardLayout>;
+}
+
+export { RelatorioPontoConteudo };
