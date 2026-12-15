@@ -14,7 +14,7 @@ import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/contexts/PermissionsContext';
-import { Clock, LogIn, LogOut, Coffee, Play, ChevronLeft, ChevronRight, Download, AlertCircle, CheckCircle2, Loader2, Calendar as CalendarIcon, History, Info, MapPin, ScanFace, ShieldAlert } from 'lucide-react';
+import { Clock, LogIn, LogOut, Coffee, Play, ChevronLeft, ChevronRight, Download, AlertCircle, CheckCircle2, Loader2, History, MapPin, ScanFace, ShieldAlert } from 'lucide-react';
 import { cn, friendlyError } from '@/lib/utils';
 import { STATUS_PONTO, statusPonto, fmtHora, fmtMin, intervalToMin } from '@/lib/rh';
 import { downloadCSV } from '@/lib/csv';
@@ -170,10 +170,10 @@ function PontoConteudo() {
 
   return (
     <>
-      <div className="max-w-2xl mx-auto space-y-6">
+      <div className="max-w-2xl mx-auto space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h1 className="text-2xl font-bold">Ponto</h1>
+            <h1 className="text-xl font-bold leading-tight">Ponto</h1>
             <p className="text-sm text-muted-foreground">{nomeVisto}</p>
           </div>
           <div className="flex items-center gap-2">
@@ -192,78 +192,47 @@ function PontoConteudo() {
 
         {!meuFunc && proprio && semVinculo}
 
-        {proprio && meuFunc && !meuRosto && (
-          <Card className="border-amber-300 bg-amber-50/60 dark:bg-amber-950/20">
-            <CardContent className="py-3 px-4 flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-start gap-2 text-sm">
-                <ShieldAlert className="h-4 w-4 text-amber-600 mt-0.5 shrink-0" />
-                <span>Seu rosto ainda não está cadastrado. Cadastre para bater o ponto com reconhecimento facial; sem ele, o ponto fica marcado como "sem verificação".</span>
+        {proprio && meuFunc && (!meuRosto || (saldoBanco && Number(saldoBanco.saldo_atual) !== 0)) && (
+          <div className="grid gap-2 md:grid-cols-2">
+            {!meuRosto && (
+              <div className="flex items-center justify-between gap-2 flex-wrap rounded-lg border border-amber-300 bg-amber-50/60 dark:bg-amber-950/20 px-3 py-2 text-xs sm:text-sm">
+                <span className="flex items-center gap-1.5"><ShieldAlert className="h-3.5 w-3.5 text-amber-600 shrink-0" />Rosto não cadastrado</span>
+                <Button size="sm" className="h-7 text-xs" onClick={() => setCadastroOpen(true)}><ScanFace className="h-3.5 w-3.5 mr-1" />Cadastrar</Button>
               </div>
-              <Button size="sm" onClick={() => setCadastroOpen(true)}><ScanFace className="h-4 w-4 mr-1" />Cadastrar meu rosto</Button>
-            </CardContent>
-          </Card>
-        )}
-
-        {proprio && meuFunc && saldoBanco && Number(saldoBanco.saldo_atual) !== 0 && (
-          <Card className={cn('border', Number(saldoBanco.saldo_atual) < 0 ? 'border-red-300 bg-red-50/60 dark:bg-red-950/20' : 'border-green-300 bg-green-50/60 dark:bg-green-950/20')}>
-            <CardContent className="py-3 px-4 flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-2 text-sm">
-                <Clock className="h-4 w-4 shrink-0" />
-                <span>
-                  {Number(saldoBanco.saldo_atual) < 0
-                    ? <>Você está <strong className="text-red-700 dark:text-red-400">devendo {fmtMin(Math.abs(Number(saldoBanco.saldo_atual)) * 60)}</strong> no banco de horas.</>
-                    : <>Você tem <strong className="text-green-700 dark:text-green-400">{fmtMin(Number(saldoBanco.saldo_atual) * 60)} a compensar</strong> no banco de horas.</>}
-                </span>
+            )}
+            {saldoBanco && Number(saldoBanco.saldo_atual) !== 0 && (
+              <div className={cn('flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs sm:text-sm',
+                Number(saldoBanco.saldo_atual) < 0 ? 'border-red-300 bg-red-50/60 dark:bg-red-950/20' : 'border-green-300 bg-green-50/60 dark:bg-green-950/20')}>
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                {Number(saldoBanco.saldo_atual) < 0
+                  ? <>Devendo <strong className="text-red-700 dark:text-red-400">{fmtMin(Math.abs(Number(saldoBanco.saldo_atual)) * 60)}</strong> no banco de horas</>
+                  : <><strong className="text-green-700 dark:text-green-400">{fmtMin(Number(saldoBanco.saldo_atual) * 60)}</strong> a compensar no banco de horas</>}
               </div>
-            </CardContent>
-          </Card>
-        )}
-
-        {proprio && meuFunc && (
-          <Card className="bg-primary/5 border-primary/20">
-            <CardContent className="py-3 px-4">
-              <div className="flex items-start gap-3">
-                <Info className="h-4 w-4 text-primary mt-0.5 shrink-0" />
-                <div className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-                  <span className="font-semibold text-foreground">O ponto é batido no aparelho da imobiliária</span> (o quiosque, com reconhecimento facial),
-                  não por aqui. Aqui você só confere os horários do dia e o histórico do mês.
-                </div>
-              </div>
-            </CardContent>
-          </Card>
+            )}
+          </div>
         )}
 
         <Card className="overflow-hidden">
-          <div className="bg-gradient-to-br from-primary/10 via-primary/5 to-background p-8 text-center border-b">
-            <div className="text-6xl font-mono font-bold tracking-tight text-primary mb-2">
-              {format(agora, 'HH:mm')}<span className="text-3xl text-primary/60">{format(agora, ':ss')}</span>
+          <div className="flex flex-wrap items-center justify-between gap-3 p-4 border-b bg-gradient-to-br from-primary/10 via-primary/5 to-background">
+            <div>
+              <div className="text-3xl font-mono font-bold tracking-tight text-primary">
+                {format(agora, 'HH:mm')}<span className="text-base text-primary/60">{format(agora, ':ss')}</span>
+              </div>
+              <div className="text-xs text-muted-foreground capitalize">{format(agora, "EEEE, dd 'de' MMMM", { locale: ptBR })}</div>
             </div>
-            <div className="text-muted-foreground capitalize">{format(agora, "EEEE, dd 'de' MMMM", { locale: ptBR })}</div>
-          </div>
-          <CardContent className="p-6">
-            {!proprio ? (
-              <div className="text-center py-8 text-muted-foreground"><AlertCircle className="h-10 w-10 mx-auto mb-2 opacity-50" /><p>Selecione "Meu Ponto" para ver os horários</p></div>
-            ) : !meuFunc ? null : proxima ? (
-              <div className="text-center py-8">
-                {(() => { const I = ACOES[proxima].icon; return <I className="h-12 w-12 mx-auto text-muted-foreground mb-3" />; })()}
-                <p className="font-semibold text-lg">Falta bater: {ACOES[proxima].label}</p>
-                <p className="text-sm text-muted-foreground mt-1">Vá até o aparelho da imobiliária para registrar</p>
-              </div>
-            ) : (
-              <div className="text-center py-8">
-                <CheckCircle2 className="h-16 w-16 mx-auto text-green-500 mb-3" />
-                <p className="font-semibold text-xl">Jornada Completa!</p>
-                <p className="text-sm text-muted-foreground mt-1">Todos os pontos foram registrados hoje</p>
-              </div>
+            {proprio && meuFunc && (
+              !proxima ? (
+                <span className="flex items-center gap-1.5 text-sm font-medium text-green-600"><CheckCircle2 className="h-5 w-5" />Jornada completa</span>
+              ) : (() => {
+                const I = ACOES[proxima].icon;
+                return <span className="flex items-center gap-1.5 text-sm font-medium"><I className="h-4 w-4 text-muted-foreground" />Falta bater: <strong>{ACOES[proxima].label}</strong></span>;
+              })()
             )}
-          </CardContent>
-        </Card>
-
-        {empId && (
-          <Card>
-            <CardHeader className="pb-3"><CardTitle className="text-base font-medium flex items-center gap-2"><CalendarIcon className="h-4 w-4" />Hoje</CardTitle></CardHeader>
-            <CardContent>
-              {loadingHoje ? <div className="flex justify-center py-4"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div> : (
+            {!proprio && <span className="text-sm text-muted-foreground">Selecione "Meu Ponto" para ver os horários</span>}
+          </div>
+          {empId && (
+            <CardContent className="p-4">
+              {loadingHoje ? <div className="flex justify-center py-2"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div> : (
                 <div className="flex justify-between">
                   {ORDEM.map((c, i) => {
                     const I = ACOES[c].icon;
@@ -271,8 +240,8 @@ function PontoConteudo() {
                     const next = !feito && ORDEM.slice(0, i).every((x) => !!hoje?.[x]);
                     return (
                       <div key={c} className="flex flex-col items-center text-center flex-1">
-                        <div className={cn('w-12 h-12 rounded-full flex items-center justify-center mb-2', feito ? CORES_STEP[c] : next ? 'bg-primary/10 text-primary ring-2 ring-primary ring-offset-2' : 'bg-muted text-muted-foreground')}>
-                          <I className="h-5 w-5" />
+                        <div className={cn('w-10 h-10 rounded-full flex items-center justify-center mb-1', feito ? CORES_STEP[c] : next ? 'bg-primary/10 text-primary ring-2 ring-primary ring-offset-2' : 'bg-muted text-muted-foreground')}>
+                          <I className="h-4 w-4" />
                         </div>
                         <span className="text-xs font-medium text-muted-foreground">{ACOES[c].label}</span>
                         <span className={cn('text-sm font-mono font-bold', feito ? 'text-foreground' : 'text-muted-foreground/50')}>{fmtHora(hoje?.[c])}</span>
@@ -283,19 +252,27 @@ function PontoConteudo() {
                   })}
                 </div>
               )}
-              {hoje?.horas_trabalhadas && (
-                <div className="mt-4 pt-4 border-t flex items-center justify-between text-sm">
-                  <span className="text-muted-foreground">Horas trabalhadas hoje</span>
-                  <span className="font-bold font-mono text-lg">{fmtMin(intervalToMin(hoje.horas_trabalhadas))}</span>
+              {(hoje?.horas_trabalhadas || hoje?.localizacao_entrada) && (
+                <div className="mt-3 pt-3 border-t flex items-center justify-between text-sm flex-wrap gap-1">
+                  {hoje?.horas_trabalhadas ? (
+                    <>
+                      <span className="text-muted-foreground">Horas trabalhadas hoje</span>
+                      <span className="font-bold font-mono">{fmtMin(intervalToMin(hoje.horas_trabalhadas))}</span>
+                    </>
+                  ) : <span />}
+                  {hoje?.localizacao_entrada && (
+                    <a className="text-xs text-muted-foreground inline-flex items-center gap-1 hover:underline" target="_blank" rel="noreferrer"
+                      href={`https://www.google.com/maps?q=${encodeURIComponent(hoje.localizacao_entrada)}`}><MapPin className="h-3 w-3" />Local da entrada</a>
+                  )}
                 </div>
               )}
-              {hoje?.localizacao_entrada && (
-                <a className="mt-2 text-xs text-muted-foreground inline-flex items-center gap-1 hover:underline" target="_blank" rel="noreferrer"
-                  href={`https://www.google.com/maps?q=${encodeURIComponent(hoje.localizacao_entrada)}`}><MapPin className="h-3 w-3" />Local da entrada</a>
-              )}
             </CardContent>
-          </Card>
-        )}
+          )}
+        </Card>
+
+        <p className="text-xs text-muted-foreground text-center px-2">
+          O ponto é batido no aparelho da imobiliária (o quiosque, com reconhecimento facial), não por aqui.
+        </p>
 
         {showHist && empId && (
           <Card>
