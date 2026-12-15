@@ -4,9 +4,11 @@ import { DashboardLayout } from '@/components/DashboardLayout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -21,7 +23,7 @@ import { FaceCapture } from '@/components/FaceCapture';
 import { openWhatsapp, hasValidWhatsapp } from '@/lib/whatsapp';
 import { formatCurrency, formatDateBR, friendlyError } from '@/lib/utils';
 import { toast } from 'sonner';
-import { Plus, Search, MoreHorizontal, Pencil, Trash2, History, MessageCircle, Copy, Download, UsersRound, UserCheck, UserX, KeyRound, Building2, Briefcase, ScanFace } from 'lucide-react';
+import { Plus, Search, MoreHorizontal, Pencil, Trash2, History, MessageCircle, Copy, Download, UsersRound, UserCheck, UserX, UserMinus, KeyRound, Building2, Briefcase, ScanFace } from 'lucide-react';
 
 type Vista = 'todos' | 'ativos' | 'departamentos' | 'cargos' | 'relatorio';
 
@@ -37,6 +39,10 @@ const Funcionarios = () => {
   const [hist, setHist] = useState<any>(null);
   const [rostoDe, setRostoDe] = useState<any>(null);
   const [rostoDel, setRostoDel] = useState<any>(null);
+  const [deslig, setDeslig] = useState<any>(null);
+  const [desligData, setDesligData] = useState('');
+  const [desligLogin, setDesligLogin] = useState(true);
+  const [desligSaving, setDesligSaving] = useState(false);
 
   const { data: emps = [], isLoading } = useQuery({
     queryKey: ['employees'],
@@ -93,6 +99,30 @@ const Funcionarios = () => {
     refresh();
   };
 
+  const confirmarDesligamento = async () => {
+    if (!deslig) return;
+    setDesligSaving(true);
+    try {
+      const { error } = await supabase.from('employees')
+        .update({ status: 'inativo', data_saida: desligData || new Date().toISOString().slice(0, 10) })
+        .eq('id', deslig.id);
+      if (error) throw error;
+      if (desligLogin && deslig.user_id) {
+        const { data, error: fErr } = await supabase.functions.invoke('admin-users', {
+          body: { action: 'set_status', user_id: deslig.user_id, status: 'inativo' },
+        });
+        if (fErr || data?.error) throw new Error(data?.error || 'Não foi possível desativar o acesso ao sistema');
+      }
+      toast.success(`${deslig.nome} foi desligado(a)`);
+      setDeslig(null);
+      refresh();
+    } catch (e: any) {
+      toast.error(friendlyError(e, 'Erro ao desligar funcionário'));
+    } finally {
+      setDesligSaving(false);
+    }
+  };
+
   const msgAcesso = (e: any) =>
     `Olá ${e.nome.split(' ')[0]}! Seu acesso ao CRM Estrela de Davi:\n\n🔗 ${window.location.origin}/login\n📧 Login: ${e.email || '(seu email)'}\n\nUse a senha que o administrador passou para você. Para bater o ponto, abra o menu "Ponto".`;
 
@@ -130,6 +160,14 @@ const Funcionarios = () => {
             {canUpdate('funcionarios') && temRosto(e.id) && <DropdownMenuItem onClick={() => setRostoDel(e)}><ScanFace className="h-4 w-4 mr-2" />Remover rosto</DropdownMenuItem>}
             {e.user_id && hasValidWhatsapp(e.telefone) && <DropdownMenuItem onClick={() => openWhatsapp(e.telefone, msgAcesso(e))}><MessageCircle className="h-4 w-4 mr-2" />Enviar acesso no WhatsApp</DropdownMenuItem>}
             {e.user_id && <DropdownMenuItem onClick={() => navigator.clipboard.writeText(msgAcesso(e)).then(() => toast.success('Mensagem copiada'))}><Copy className="h-4 w-4 mr-2" />Copiar link de acesso</DropdownMenuItem>}
+            {canUpdate('funcionarios') && e.status === 'ativo' && (
+              <DropdownMenuItem
+                className="text-amber-600 focus:text-amber-600"
+                onClick={() => { setDeslig(e); setDesligData(new Date().toISOString().slice(0, 10)); setDesligLogin(!!e.user_id); }}
+              >
+                <UserMinus className="h-4 w-4 mr-2" />Desligar
+              </DropdownMenuItem>
+            )}
             {canDelete('funcionarios') && (<><DropdownMenuSeparator /><DropdownMenuItem className="text-destructive" onClick={() => setDel(e)}><Trash2 className="h-4 w-4 mr-2" />Excluir</DropdownMenuItem></>)}
           </DropdownMenuContent>
         </DropdownMenu>
@@ -315,6 +353,33 @@ const Funcionarios = () => {
           setRostoDel(null);
         }}
       />
+      <Dialog open={!!deslig} onOpenChange={(o) => !o && setDeslig(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Desligar {deslig?.nome}?</DialogTitle></DialogHeader>
+          <div className="space-y-4">
+            <p className="text-sm text-muted-foreground">
+              O funcionário fica marcado como Inativo e some das listas de ponto, banco de horas e folha. O histórico é mantido.
+            </p>
+            <div className="space-y-1.5">
+              <Label htmlFor="data-saida-desligar">Data de saída</Label>
+              <Input id="data-saida-desligar" type="date" value={desligData} onChange={(e) => setDesligData(e.target.value)} />
+            </div>
+            {deslig?.user_id && (
+              <label className="flex items-start gap-2 text-sm cursor-pointer">
+                <Checkbox checked={desligLogin} onCheckedChange={(c) => setDesligLogin(!!c)} className="mt-0.5" />
+                <span>Também desativar o acesso dele ao sistema (ele não consegue mais fazer login)</span>
+              </label>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeslig(null)} disabled={desligSaving}>Cancelar</Button>
+            <Button className="bg-none bg-amber-600 shadow-none hover:bg-amber-700 hover:brightness-100" onClick={confirmarDesligamento} disabled={desligSaving}>
+              {desligSaving ? 'Aguarde...' : 'Desligar'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ConfirmDialog
         open={!!del}
         onOpenChange={(o) => !o && setDel(null)}
