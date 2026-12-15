@@ -20,6 +20,18 @@ type SidebarContextValue = {
 const SidebarContext = React.createContext<SidebarContextValue | null>(null);
 const STORAGE_KEY = 'sidebar_state';
 
+// o menu lateral remonta a cada troca de página; isso guarda até onde a pessoa rolou
+// para o menu abrir já na mesma posição, em vez de voltar pro topo
+let ultimaRolagemMenu = 0;
+function useManterRolagemMenu<T extends HTMLElement>() {
+  const ref = React.useRef<T>(null);
+  React.useLayoutEffect(() => {
+    if (ref.current) ref.current.scrollTop = ultimaRolagemMenu;
+  }, []);
+  const onScroll = (e: React.UIEvent<T>) => { ultimaRolagemMenu = e.currentTarget.scrollTop; };
+  return { ref, onScroll };
+}
+
 export function useSidebar() {
   const ctx = React.useContext(SidebarContext);
   if (!ctx) throw new Error('useSidebar precisa estar dentro de SidebarProvider');
@@ -61,6 +73,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
 export function Sidebar({ className, children }: { className?: string; children: React.ReactNode }) {
   const { isMobile, openMobile, setOpenMobile, state } = useSidebar();
+  const rolagem = useManterRolagemMenu<HTMLDivElement>();
 
   if (isMobile) {
     return (
@@ -72,7 +85,7 @@ export function Sidebar({ className, children }: { className?: string; children:
             className="fixed inset-y-0 left-0 z-50 h-full w-72 border-r border-border bg-sidebar text-sidebar-foreground shadow-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left duration-300"
           >
             <DialogPrimitive.Title className="sr-only">Menu</DialogPrimitive.Title>
-            <div className="flex h-full flex-col overflow-y-auto">{children}</div>
+            <div ref={rolagem.ref} onScroll={rolagem.onScroll} className="flex h-full flex-col overflow-y-auto">{children}</div>
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
@@ -88,7 +101,7 @@ export function Sidebar({ className, children }: { className?: string; children:
         className,
       )}
     >
-      <div className="flex h-full flex-col overflow-y-auto overflow-x-hidden">{children}</div>
+      <div ref={rolagem.ref} onScroll={rolagem.onScroll} className="flex h-full flex-col overflow-y-auto overflow-x-hidden">{children}</div>
     </aside>
   );
 }

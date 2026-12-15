@@ -38,16 +38,6 @@ const CORES_STEP: Record<Campo, string> = {
   saida: 'bg-red-100 text-red-600 dark:bg-red-900/50',
 };
 
-const pegarLocalizacao = () =>
-  new Promise<string | null>((resolve) => {
-    if (!navigator.geolocation) return resolve(null);
-    navigator.geolocation.getCurrentPosition(
-      (p) => resolve(`${p.coords.latitude.toFixed(5)},${p.coords.longitude.toFixed(5)}`),
-      () => resolve(null),
-      { timeout: 5000, maximumAge: 60000 },
-    );
-  });
-
 function PontoConteudo() {
   const { user } = useAuth();
   const { canRead, canUpdate } = usePermissions();
@@ -60,7 +50,6 @@ function PontoConteudo() {
   const [showHist, setShowHist] = useState(false);
   const [just, setJust] = useState<any>(null);
   const [justTxt, setJustTxt] = useState('');
-  const [facialOpen, setFacialOpen] = useState(false);
   const [cadastroOpen, setCadastroOpen] = useState(false);
 
   useEffect(() => { const t = setInterval(() => setAgora(new Date()), 1000); return () => clearInterval(t); }, []);
@@ -131,29 +120,6 @@ function PontoConteudo() {
       if (error) throw error;
       return data || [];
     },
-  });
-
-  const bater = useMutation({
-    mutationFn: async (descritor: number[] | null) => {
-      const loc = await pegarLocalizacao();
-      const { data, error } = await supabase.rpc('registrar_ponto_facial', { _localizacao: loc, _descriptor: descritor });
-      if (error) throw error;
-      return data as any;
-    },
-    onSuccess: (d) => {
-      qc.invalidateQueries({ queryKey: ['ponto-hoje'] });
-      qc.invalidateQueries({ queryKey: ['ponto-mes'] });
-      const nome = ACOES[d?.campo as Campo]?.label || 'Ponto';
-      if (d?.facial === 'nao_confere') toast.warning(`${nome} registrada às ${format(new Date(), 'HH:mm')}, mas o rosto não confere. O RH vai conferir.`);
-      else toast.success(`${nome} registrada às ${format(new Date(), 'HH:mm')}${d?.facial === 'verificado' ? ' ✓ rosto confirmado' : ''}`);
-      setFacialOpen(false);
-    },
-    // sem toast aqui: no fluxo com rosto o erro aparece dentro da câmera; no fluxo sem rosto o toast sai em semRosto()
-  });
-
-  const semRosto = () => bater.mutate(null, {
-    onError: (e) => toast.error(friendlyError(e, 'Erro ao registrar ponto')),
-    onSettled: () => setFacialOpen(false),
   });
 
   const justificar = useMutation({
@@ -259,9 +225,8 @@ function PontoConteudo() {
               <div className="flex items-start gap-3">
                 <Info className="h-4 w-4 text-primary mt-0.5 shrink-0" />
                 <div className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-                  <span className="font-semibold text-foreground">Como bater seu ponto:</span> toque no botão grande abaixo. A sequência é{' '}
-                  <strong>Entrada</strong> → <strong>Almoço</strong> → <strong>Retorno</strong> → <strong>Saída</strong>. O horário gravado é o do servidor,
-                  não o do seu celular. Se pedir localização, aceite (opcional).
+                  <span className="font-semibold text-foreground">O ponto é batido no aparelho da imobiliária</span> (o quiosque, com reconhecimento facial),
+                  não por aqui. Aqui você só confere os horários do dia e o histórico do mês.
                 </div>
               </div>
             </CardContent>
@@ -277,16 +242,13 @@ function PontoConteudo() {
           </div>
           <CardContent className="p-6">
             {!proprio ? (
-              <div className="text-center py-8 text-muted-foreground"><AlertCircle className="h-10 w-10 mx-auto mb-2 opacity-50" /><p>Selecione "Meu Ponto" para registrar</p></div>
+              <div className="text-center py-8 text-muted-foreground"><AlertCircle className="h-10 w-10 mx-auto mb-2 opacity-50" /><p>Selecione "Meu Ponto" para ver os horários</p></div>
             ) : !meuFunc ? null : proxima ? (
-              <button
-                onClick={() => (meuRosto ? setFacialOpen(true) : bater.mutate(null, { onError: (e) => toast.error(friendlyError(e, 'Erro ao registrar ponto')) }))}
-                disabled={bater.isPending || loadingHoje}
-                className={cn('w-full h-24 rounded-2xl font-bold text-xl text-white shadow-lg bg-gradient-to-r transition-all hover:scale-[1.02] active:scale-[0.98]',
-                  'flex items-center justify-center gap-3 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none', ACOES[proxima].color)}
-              >
-                {bater.isPending ? <Loader2 className="h-8 w-8 animate-spin" /> : (() => { const I = ACOES[proxima].icon; return <><I className="h-8 w-8" /><span>Bater Ponto - {ACOES[proxima].label}</span></>; })()}
-              </button>
+              <div className="text-center py-8">
+                {(() => { const I = ACOES[proxima].icon; return <I className="h-12 w-12 mx-auto text-muted-foreground mb-3" />; })()}
+                <p className="font-semibold text-lg">Falta bater: {ACOES[proxima].label}</p>
+                <p className="text-sm text-muted-foreground mt-1">Vá até o aparelho da imobiliária para registrar</p>
+              </div>
             ) : (
               <div className="text-center py-8">
                 <CheckCircle2 className="h-16 w-16 mx-auto text-green-500 mb-3" />
@@ -397,16 +359,6 @@ function PontoConteudo() {
         )}
       </div>
 
-      <FaceCapture
-        open={facialOpen}
-        onOpenChange={setFacialOpen}
-        titulo="Bater ponto com o rosto"
-        descricao="Olhe de frente para a câmera e fique parado."
-        onRosto={async (d) => {
-          try { await bater.mutateAsync(d); } catch (e) { throw new Error(friendlyError(e, 'Erro ao registrar ponto')); }
-        }}
-        onSemRosto={semRosto}
-      />
       <FaceCapture
         open={cadastroOpen}
         onOpenChange={setCadastroOpen}
